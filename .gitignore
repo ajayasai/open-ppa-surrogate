@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Jupyter / Colab artifacts
+.ipynb_checkpoints/
+workspace_cache/
+*.pkl
+*.pt
+*.pth
+*.tgz
+*.zip
+
+# EDA scratch outputs
+*.vcd
+*.vvp
+*.log
+tmp_*/
+eda_tools/
+circuitnet3_raw/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
