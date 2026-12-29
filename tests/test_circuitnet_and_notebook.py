@@ -13,6 +13,7 @@ from open_ppa.data.circuitnet_loader import (
     infer_source_group,
     parse_power_summary,
 )
+from open_ppa.eda.activity_profiler import parse_vcd_toggle_rate
 from open_ppa.eda.openroad_oracle import parse_abc_delay_ns, parse_opensta_reports, parse_yosys_stat
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -121,6 +122,31 @@ def test_circuitnet_loader_and_power_parser(tmp_path: Path) -> None:
     assert abs(cn3_samples[0].arrival_time_ns - (0.0283 + 0.0180)) < 1e-5
     assert abs(cn3_samples[0].total_power_mw - 1.74020673) < 1e-5
     assert cn3_samples[0].area_um2 > 0.0
+    assert cn3_samples[0].endpoint_at_quantiles is not None
+    assert len(cn3_samples[0].endpoint_at_quantiles) == 4
+    assert abs(cn3_samples[0].endpoint_at_quantiles[3] - cn3_samples[0].arrival_time_ns) < 1e-5
+
+
+def test_vcd_toggle_rate_parser() -> None:
+    sample_vcd = """
+$var wire 1 ! clk $end
+$var wire 4 " data $end
+$enddefinitions $end
+#0
+0!
+b0000 "
+#5
+1!
+b1010 "
+#10
+0!
+b1111 "
+"""
+    prof = parse_vcd_toggle_rate(sample_vcd, cycles=2)
+    # 1! toggled 2x, data toggled 2 bits (0000->1010) + 2 bits (1010->1111) = 4 bits -> total 6 toggles over 5 bits * 2 cycles
+    assert prof.total_bit_toggles == 6
+    assert prof.total_tracked_bits == 5
+    assert abs(prof.mean_toggle_per_cycle - 0.6) < 1e-6
 
 
 def test_gnn_surrogate_syntax_and_colab_notebook_validity() -> None:

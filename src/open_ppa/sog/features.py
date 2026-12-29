@@ -65,6 +65,15 @@ FEATURE_NAMES: tuple[str, ...] = (
     # Target clock constraint conditioning
     "clock_period_ns",
     "delay_to_clock_ratio",
+    # Switching-activity & glitch power physics features (Parker-McCluskey + optional VCD)
+    "log_dyn_power_proxy",
+    "log_glitch_power_proxy",
+    "log_clock_power_proxy",
+    "mean_toggle_rate",
+    "p95_toggle_rate",
+    "active_comb_frac",
+    "max_glitch_skew",
+    "p95_glitch_skew",
 )
 
 
@@ -74,11 +83,16 @@ def _safe_quantile(arr: np.ndarray, q: float) -> float:
     return float(np.quantile(arr, q))
 
 
-def extract_global_features(sog: SOGGraph, clock_period_ns: float = 5.0) -> np.ndarray:
-    """Extract a 48-dimensional structural PPA feature vector from a SOGGraph.
+def extract_global_features(
+    sog: SOGGraph,
+    clock_period_ns: float = 5.0,
+    measured_toggle_rate: float | None = None,
+) -> np.ndarray:
+    """Extract a 56-dimensional structural + switching-activity PPA feature vector from a SOGGraph.
 
     Designed for both tabular surrogate models (LightGBM/XGBoost) and global
-    conditioning vectors in the Direction-Aware GNN.
+    conditioning vectors in the Direction-Aware GNN. If `measured_toggle_rate` (e.g., from
+    a 100-cycle Verilator/Icarus VCD pass) is supplied, it rescales the vectorless activity proxy.
     """
     n = max(sog.num_nodes, 1)
     e = sog.num_edges
@@ -141,6 +155,32 @@ def extract_global_features(sog: SOGGraph, clock_period_ns: float = 5.0) -> np.n
     # Heuristic 45nm gate-level delay scale (~0.06ns per unit weighted level) for ratio feature
     delay_to_clk = (max_wdelay * 0.06) / clk
 
+    # Vectorless switching-activity & glitch-power physics features
+    if sog.toggle_rate.size == sog.num_nodes and sog.num_nodes > 0:
+        tr = sog.toggle_rate.astype(np.float64)
+        gs = sog.glitch_skew.astype(np.float64)
+    else:
+        tr = np.full(sog.num_nodes, 0.25, dtype=np.float64)
+        gs = np.zeros(sog.num_nodes, dtype=np.float64)
+
+    if measured_toggle_rate is not None and tr.size > 0:
+        cur_mean = max(float(np.mean(tr)), 1e-4)
+        tr = np.clip(tr * (float(measured_toggle_rate) / cur_mean), 0.0, 2.0)
+
+    if sog.num_nodes > 0:
+        node_area_w = area_weights[tids]
+        dyn_power_proxy = float(np.sum(tr * (1.0 + fo) * np.maximum(node_area_w, 0.5))) / clk
+        glitch_power_proxy = float(np.sum(gs * tr * (1.0 + fo))) / clk
+        clock_power_proxy = float(n_dff * 4.5 + 0.1 * n_dff * np.log1p(n_dff)) / clk
+        mean_tr = float(np.mean(tr))
+        p95_tr = _safe_quantile(tr, 0.95)
+        active_comb = float(np.mean(tr[comb_mask] > 0.15)) if np.any(comb_mask) else 0.0
+        max_gs = float(np.max(gs))
+        p95_gs = _safe_quantile(gs, 0.95)
+    else:
+        dyn_power_proxy = glitch_power_proxy = clock_power_proxy = 0.0
+        mean_tr = p95_tr = active_comb = max_gs = p95_gs = 0.0
+
     feats = np.array(
         [
             np.log1p(sog.num_nodes),
@@ -191,6 +231,14 @@ def extract_global_features(sog: SOGGraph, clock_period_ns: float = 5.0) -> np.n
             float(np.mean(fi)) if fi.size else 0.0,
             clk,
             delay_to_clk,
+            np.log1p(dyn_power_proxy),
+            np.log1p(glitch_power_proxy),
+            np.log1p(clock_power_proxy),
+            mean_tr,
+            p95_tr,
+            active_comb,
+            max_gs,
+            p95_gs,
         ],
         dtype=np.float32,
     )

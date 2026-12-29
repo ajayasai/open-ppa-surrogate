@@ -36,6 +36,7 @@ class CircuitNetSample:
     total_power_mw: float
     clock_period_ns: float
     clock_port: str = "clk"
+    endpoint_at_quantiles: Optional[tuple[float, float, float, float]] = None
 
 
 def infer_source_group(design_id: str) -> str:
@@ -191,9 +192,12 @@ _PIN_RE = re.compile(r"\.([A-Za-z_]\w*)\s*\(\s*([^)]+?)\s*\)")
 def compute_post_route_metrics_from_circuitnet(
     meta: dict[str, Any],
     netlist_path: Optional[Path] = None,
-) -> tuple[float, float]:
-    """Compute `(area_um2, worst_arrival_time_ns)` from CircuitNet 3.0 per-instance `feature.json`
-    + optional `final_netlist.v` using exact post-route per-pin cell delays.
+) -> tuple[float, float, tuple[float, float, float, float]]:
+    """Compute `(area_um2, worst_arrival_time_ns, endpoint_quantiles)` from CircuitNet 3.0
+    per-instance `feature.json` + optional `final_netlist.v` using exact post-route cell delays.
+
+    `endpoint_quantiles` returns `(p50, p75, p90, max)` arrival times across all register/PO
+    timing endpoints for RTL-Timer-style dense endpoint supervision.
     """
     total_area = 0.0
     inst_delays: dict[str, tuple[dict[str, float], float]] = {}
@@ -219,6 +223,7 @@ def compute_post_route_metrics_from_circuitnet(
 
     # Propagate exact post-route pin-to-pin delays over final_netlist.v combinational DAG
     worst_at = 0.0
+    endpoint_arrivals: dict[str, float] = {}
     if netlist_path is not None and netlist_path.is_file():
         vtext = netlist_path.read_text(encoding="utf-8", errors="ignore")
         net_driver: dict[str, str] = {}
@@ -285,7 +290,11 @@ def compute_post_route_metrics_from_circuitnet(
             u_at = 0.0 if inst_is_seq.get(u, False) else arrival.get(u, 0.0)
             if u_at > worst_at:
                 worst_at = u_at
-            for v, arc_d in adj.get(u, ()):
+            outs = adj.get(u, ())
+            if not outs and u in comb_set and u_at > 0.0:
+                # Primary-output combinational sink
+                endpoint_arrivals[u] = max(endpoint_arrivals.get(u, 0.0), u_at)
+            for v, arc_d in outs:
                 cand = u_at + arc_d
                 if v in comb_set:
                     if cand > arrival.get(v, 0.0):
@@ -295,6 +304,7 @@ def compute_post_route_metrics_from_circuitnet(
                         q.append(v)
                 else:
                     # Capture at DFF D-pin
+                    endpoint_arrivals[v] = max(endpoint_arrivals.get(v, 0.0), cand)
                     if cand > worst_at:
                         worst_at = cand
 
@@ -305,7 +315,16 @@ def compute_post_route_metrics_from_circuitnet(
             k = max(int(len(all_d) * 0.05), 1)
             worst_at = sum(all_d[:k])
 
-    return total_area, worst_at
+    ep_vals = sorted(v for v in endpoint_arrivals.values() if v > 0.0)
+    if ep_vals:
+        def _q(frac: float) -> float:
+            idx = min(max(int(round(frac * (len(ep_vals) - 1))), 0), len(ep_vals) - 1)
+            return float(ep_vals[idx])
+        ep_quantiles = (_q(0.50), _q(0.75), _q(0.90), float(worst_at))
+    else:
+        ep_quantiles = (0.55 * worst_at, 0.75 * worst_at, 0.90 * worst_at, float(worst_at))
+
+    return total_area, worst_at, ep_quantiles
 
 
 def _find_dataset_pairs(root: Path) -> list[tuple[Path, Path]]:
@@ -429,9 +448,10 @@ def discover_circuitnet_samples(
                 except json.JSONDecodeError:
                     meta = {}
 
+            ep_quantiles: Optional[tuple[float, float, float, float]] = None
             if _is_per_instance_feature_json(meta):
                 clock_ns = 5.0
-                area, at = compute_post_route_metrics_from_circuitnet(
+                area, at, ep_quantiles = compute_post_route_metrics_from_circuitnet(
                     meta, netlist_path if netlist_path.is_file() else None
                 )
                 wns = clock_ns - at
@@ -485,6 +505,7 @@ def discover_circuitnet_samples(
                     total_power_mw=power,
                     clock_period_ns=clock_ns,
                     clock_port=clk_port,
+                    endpoint_at_quantiles=ep_quantiles,
                 )
             )
             if max_samples is not None and len(samples) >= max_samples:

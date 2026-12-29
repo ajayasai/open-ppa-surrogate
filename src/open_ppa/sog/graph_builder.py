@@ -66,8 +66,8 @@ OP_AREA_WEIGHT: dict[str, float] = {
 SEQ_CLOCK_PINS: frozenset[str] = frozenset({"C", "CLK", "G", "EN_CLK"})
 
 # Per-node feature layout:
-# 11 one-hot node types + 12 continuous structural/timing features = 23 dims
-NODE_FEATURE_DIM: int = len(NODE_TYPES) + 12
+# 11 one-hot node types + 16 continuous structural/timing/activity/glitch features = 27 dims
+NODE_FEATURE_DIM: int = len(NODE_TYPES) + 16
 
 
 def classify_yosys_cell(cell_type: str) -> str:
@@ -109,6 +109,9 @@ class SOGGraph:
     weighted_bwd_delay: np.ndarray       # shape [N], float32 (op-weighted required-distance proxy)
     is_endpoint: np.ndarray              # shape [N], bool (PO or DFF receiving data)
     is_startpoint: np.ndarray            # shape [N], bool (PI or DFF driving data)
+    signal_prob: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    toggle_rate: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    glitch_skew: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     clock_nets: set[int] = field(default_factory=set)
     const_input_count: int = 0
     had_comb_cycle: bool = False
@@ -434,7 +437,70 @@ def build_sog_from_yosys_json(
     is_startpoint = is_pi | (is_dff & (fanout > 0))
     is_endpoint = is_po | (is_dff & (fanin > 0))
 
-    # 7. Assemble 23-dim per-node feature matrix for GNN models
+    # 6b. Vectorless Probabilistic Switching-Activity (Parker-McCluskey) & Glitch-Skew Propagation
+    # Models why XOR/MUX cones burn high dynamic power while deep AND/OR cones collapse p1 -> 0/1,
+    # and why unbalanced input arrival depths create glitch switching power.
+    signal_prob = np.full(num_nodes, 0.5, dtype=np.float32)
+    toggle_rate = np.full(num_nodes, 0.25, dtype=np.float32)
+    glitch_skew = np.zeros(num_nodes, dtype=np.float32)
+
+    not_id = NODE_TYPE_TO_ID["NOT_BUF"]
+    and_id = NODE_TYPE_TO_ID["AND_NAND"]
+    or_id = NODE_TYPE_TO_ID["OR_NOR"]
+    xor_id = NODE_TYPE_TO_ID["XOR_XNOR"]
+    mux_id = NODE_TYPE_TO_ID["MUX"]
+    aoi_id = NODE_TYPE_TO_ID["AOI_OAI"]
+
+    for u in topo_order:
+        if is_pi[u]:
+            signal_prob[u] = 0.5
+            toggle_rate[u] = 0.5
+            continue
+        if is_dff[u]:
+            # Registers toggle at moderate data activity (~0.25) relative to free-running PIs
+            signal_prob[u] = 0.5
+            toggle_rate[u] = 0.25
+            continue
+        preds = adj_bwd[u]
+        if not preds:
+            continue
+
+        in_p = [float(signal_prob[p]) for p in preds]
+        in_depths = [0.0 if (is_pi[p] or is_dff[p]) else float(fwd_depth[p]) for p in preds]
+        if len(in_depths) >= 2:
+            glitch_skew[u] = float(max(in_depths) - min(in_depths))
+
+        tid = int(node_type_ids[u])
+        if tid == not_id:
+            p1 = 1.0 - in_p[0]
+        elif tid == and_id:
+            p1 = 1.0
+            for pv in in_p:
+                p1 *= pv
+        elif tid == or_id:
+            p0 = 1.0
+            for pv in in_p:
+                p0 *= (1.0 - pv)
+            p1 = 1.0 - p0
+        elif tid == xor_id:
+            p1 = in_p[0]
+            for pv in in_p[1:]:
+                p1 = p1 * (1.0 - pv) + (1.0 - p1) * pv
+        elif tid == mux_id and len(in_p) >= 2:
+            p1 = 0.5 * in_p[0] + 0.5 * in_p[1]
+        elif tid == aoi_id:
+            # Approximate compound AND-OR-INV output probability
+            p1 = float(np.clip(1.0 - 0.5 * float(np.mean(in_p)), 0.05, 0.95))
+        else:
+            p1 = float(np.mean(in_p))
+
+        p1 = float(np.clip(p1, 1e-4, 1.0 - 1e-4))
+        signal_prob[u] = p1
+        # Static zero-delay switching probability alpha = 2*p1*(1-p1), boosted mildly by glitch skew
+        base_alpha = 2.0 * p1 * (1.0 - p1)
+        toggle_rate[u] = float(base_alpha * (1.0 + 0.08 * min(float(glitch_skew[u]), 10.0)))
+
+    # 7. Assemble 27-dim per-node feature matrix for GNN models
     node_features = np.zeros((num_nodes, NODE_FEATURE_DIM), dtype=np.float32)
     if num_nodes > 0:
         node_features[np.arange(num_nodes), node_type_ids] = 1.0
@@ -452,6 +518,9 @@ def build_sog_from_yosys_json(
         path_through_node = np.where(is_comb, np.maximum(path_sum_d - 1.0, 0.0), path_sum_d)
         criticality = np.clip(path_through_node / max_depth, 0.0, 1.5)
 
+        area_w_arr = np.array([OP_AREA_WEIGHT[NODE_TYPES[int(tid)]] for tid in node_type_ids], dtype=np.float32)
+        node_dyn_pwr = toggle_rate * (1.0 + fanout.astype(np.float32)) * np.maximum(area_w_arr, 0.5)
+
         cont = np.column_stack(
             [
                 np.log1p(fanin.astype(np.float32)),
@@ -466,6 +535,10 @@ def build_sog_from_yosys_json(
                 criticality,
                 is_startpoint.astype(np.float32),
                 is_endpoint.astype(np.float32),
+                signal_prob,
+                toggle_rate,
+                np.log1p(glitch_skew),
+                np.log1p(node_dyn_pwr),
             ]
         )
         node_features[:, len(NODE_TYPES) :] = cont
@@ -484,6 +557,9 @@ def build_sog_from_yosys_json(
         weighted_bwd_delay=weighted_bwd,
         is_endpoint=is_endpoint,
         is_startpoint=is_startpoint,
+        signal_prob=signal_prob,
+        toggle_rate=toggle_rate,
+        glitch_skew=glitch_skew,
         clock_nets=clock_nets,
         const_input_count=const_input_count,
         had_comb_cycle=had_comb_cycle,

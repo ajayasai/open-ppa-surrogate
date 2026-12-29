@@ -20,10 +20,12 @@ class PPADatasetSample:
     design_id: str
     source_group: str
     sog: SOGGraph
-    global_features: np.ndarray     # shape [48], float32
+    global_features: np.ndarray     # shape [56], float32
     targets: np.ndarray             # shape [3]: [area_um2, arrival_time_ns, total_power_mw], float32
     clock_period_ns: float = 5.0
     wns_ns: float = 0.0
+    # Optional RTL-Timer dense endpoint timing profile: [p50, p75, p90, max] arrival times (ns)
+    endpoint_at_quantiles: np.ndarray | None = None
 
 
 class PPATargetScaler:

@@ -105,12 +105,24 @@ def test_sog_sequential_cut_and_timing_depth() -> None:
 
 def test_global_features_and_bottlenecks() -> None:
     sog = build_sog_from_yosys_json(_make_sample_yosys_sequential_json())
+    assert sog.node_features.shape == (sog.num_nodes, 27)
+    assert sog.signal_prob.shape == (sog.num_nodes,)
+    assert sog.toggle_rate.shape == (sog.num_nodes,)
+    assert sog.glitch_skew.shape == (sog.num_nodes,)
+    assert np.all((sog.signal_prob >= 0.0) & (sog.signal_prob <= 1.0))
+
     feats = extract_global_features(sog, clock_period_ns=4.0)
     assert feats.shape == (len(FEATURE_NAMES),)
+    assert len(FEATURE_NAMES) == 56
     assert np.all(np.isfinite(feats))
     # max_comb_depth feature should be 2.0
     assert feats[FEATURE_NAMES.index("max_comb_depth")] == 2.0
     assert feats[FEATURE_NAMES.index("clock_period_ns")] == 4.0
+    assert feats[FEATURE_NAMES.index("log_dyn_power_proxy")] > 0.0
+
+    # Dynamic VCD toggle rate rescaling increases dynamic power proxy monotonically
+    feats_hi = extract_global_features(sog, clock_period_ns=4.0, measured_toggle_rate=0.8)
+    assert feats_hi[FEATURE_NAMES.index("log_dyn_power_proxy")] > feats[FEATURE_NAMES.index("log_dyn_power_proxy")]
 
     summary = summarize_bottlenecks(sog, top_k=3)
     assert summary["module"] == "demo_seq"

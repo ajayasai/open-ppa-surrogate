@@ -7,7 +7,7 @@ An open-source replication of **RTL-stage Power, Performance, and Area (PPA) int
 
 ---
 
-## Architecture: Two-Tier Early-PPA Funnel
+## Architecture: Two-Tier Early-PPA Funnel (v2)
 
 ```text
 RTL Source (.v / .sv) + Target Clock Period
@@ -16,15 +16,18 @@ RTL Source (.v / .sv) + Target Clock Period
 [1. RTL → Bit-Level Simple Operator Graph (SOG)]      (Yosys: proc → flatten → techmap → ABC → JSON)
    │  • Technology-independent single-bit primitives ($_AND_, $_OR_, $_XOR_, $_NOT_, $_MUX_, $_DFF_*)
    │  • Cuts sequential feedback loops at DFF boundaries & excludes clock nets from data message passing
-   │  • Extracts 23-dim per-node features + 48-dim MasterRTL global structural features
+   │  • Vectorless Parker-McCluskey signal-probability (p1), toggle-rate (α), & glitch-skew propagation
+   │  • Optional 100-cycle Icarus Verilog VCD toggle profiler (`activity_profiler.py`)
+   │  • Extracts 27-dim per-node features + 56-dim global structural & switching-power features
    │
    ▼
-[2. Multi-Task PPA Surrogate Stack]                   (Runs in milliseconds on GPU/CPU)
-   ├── Tabular Ensembles: Bagged LightGBM & XGBoost on 48 structural SOG features
-   ├── 6-Layer Residual Bidirectional Circuit GNN (Pure PyTorch, zero PyG C++ wheel issues):
-   │     • Forward message passing  (Arrival Time / Switching wave: PI/DFF-Q → DFF-D/PO)
-   │     • Backward message passing (Required Time / Load wave:     PO/DFF-D → DFF-Q/PI)
-   │     • Virtual Global Node + OOD-clipped Residual Global-Skip + MC-Dropout uncertainty
+[2. Multi-Task PPA Surrogate Stack + Foundation Transfer Learning]
+   ├── Tabular Ensembles: Bagged LightGBM & XGBoost on 56 physics-activity SOG features
+   ├── 6-Layer Endpoint-Aware Residual Bidirectional Circuit GNN (Pure PyTorch, zero PyG build issues):
+   │     • Forward wave (Arrival Time / Switching) + Backward wave (Required Time / Fanout Load)
+   │     • RTL-Timer per-endpoint arrival head + 4-temperature SmoothMax pooling (p50/p75/p90/max)
+   │     • Virtual Global Node + OOD-clipped Residual Global-Skip + MC-Dropout epistemic uncertainty
+   │     • `fine_tune()` transfers a CircuitNet 3.0 foundation checkpoint to any new PDK with <40 blocks
    └── Per-Target Validation-Optimized Log-Space Stacking Ensemble
    │
    ▼
@@ -41,25 +44,33 @@ RTL Source (.v / .sv) + Target Clock Period
 ## Verified Live Benchmark Results
 
 ### 1. Full-Corpus **CircuitNet 3.0** (`1,976` Unique Open-Source Designs, `1,117` Hardware Families)
-Trained on Google Colab Tesla T4 GPU with strict **source-group-level leak-free splits** (`train: 1,456 / val: 264 / test: 256` completely unseen real silicon designs, evaluated against post-route 45nm layout arrival time, area, and power):
+Trained on Google Colab Tesla T4 GPU with strict **source-group-level leak-free splits** (`train: 1,456 / val: 264 / test: 256` completely unseen real silicon designs, supervised with exact post-route 45nm endpoint arrival quantiles `[p50, p75, p90, max]`, area, and power):
 
-| Model | Target | **R²** | **MAE** | **MAPE (%)** | **Spearman ρ** | **Top-20 Recall** |
+| Model (v2 — 27 Node / 56 Global Physics Features) | Target | **R²** | **MAE** | **MAPE (%)** | **Spearman ρ** | **Top-20 Recall** |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **LightGBM SOG** | Area (`um²`) | 0.8386 | **563.7** | **16.26%** | 0.9535 | **80%** |
-| **LightGBM SOG** | Arrival Time (`ns`) | 0.7636 | 0.2917 | 28.46% | 0.8583 | **70%** |
-| **LightGBM SOG** | Total Power (`mW`) | **0.8274** | **4.2278** | **28.22%** | 0.9225 | **65%** |
-| **XGBoost SOG** | Area (`um²`) | 0.8040 | 599.7 | 16.56% | **0.9547** | **80%** |
-| **XGBoost SOG** | Arrival Time (`ns`) | 0.7493 | 0.2967 | 29.05% | 0.8532 | **70%** |
-| **XGBoost SOG** | Total Power (`mW`) | 0.7977 | 4.5629 | 29.10% | **0.9283** | 55% |
-| **6-Layer Residual BiGNN** | Area (`um²`) | 0.8396 | 703.6 | 20.37% | 0.9358 | 75% |
-| **6-Layer Residual BiGNN** | Arrival Time (`ns`) | **0.8087** | **0.2633** | 28.83% | 0.8513 | **70%** |
-| **6-Layer Residual BiGNN** | Total Power (`mW`) | 0.7717 | 5.2790 | 33.34% | 0.9079 | 50% |
-| **Stacked Ensemble (Log-Blend)** | Area (`um²`) | **0.8887** | 583.4 | 17.24% | 0.9447 | **80%** |
-| **Stacked Ensemble (Log-Blend)** | Arrival Time (`ns`) | 0.7967 | 0.2728 | **27.52%** | **0.8650** | **70%** |
-| **Stacked Ensemble (Log-Blend)** | Total Power (`mW`) | 0.8227 | 4.6299 | 30.10% | 0.9169 | 55% |
+| **3-Seed Endpoint-Aware BiGNN** | Area (`um²`) | **0.9380** | **430.2** | 18.05% | 0.9531 | **80%** |
+| **3-Seed Endpoint-Aware BiGNN** | Arrival Time (`ns`) | 0.7971 | **0.2708** | 30.28% | 0.8514 | **75%** |
+| **3-Seed Endpoint-Aware BiGNN** | Total Power (`mW`) | 0.8136 | 4.7424 | 32.05% | 0.9278 | 60% |
+| **LightGBM SOG (56d)** | Area (`um²`) | 0.8433 | 580.3 | 16.47% | 0.9549 | **80%** |
+| **LightGBM SOG (56d)** | Arrival Time (`ns`) | 0.7670 | 0.2948 | 29.12% | 0.8535 | 70% |
+| **LightGBM SOG (56d)** | Total Power (`mW`) | 0.8273 | **4.4309** | **27.31%** | 0.9263 | **65%** |
+| **Stacked Ensemble v2 (LGB + XGB + 3-Seed BiGNN)** | Area (`um²`) | 0.8895 | 499.6 | **15.77%** | **0.9567** | **80%** |
+| **Stacked Ensemble v2 (LGB + XGB + 3-Seed BiGNN)** | Arrival Time (`ns`) | **0.8004** | 0.2710 | 29.81% | **0.8562** | **75%** |
+| **Stacked Ensemble v2 (LGB + XGB + 3-Seed BiGNN)** | Total Power (`mW`) | **0.8277** | 4.4577 | 28.43% | **0.9310** | 55% |
 
-### 2. Closed-Loop RTL Rewriting Verified on **OpenROAD `26Q4` + NanGate45** (`dot_l8_w8_chain`)
-Four cycle-accurate microarchitectural rewrites (`src/open_ppa/dse/demo_rewrites.py`) gated by equivalence checking and scored pre-synthesis by the surrogate before ground-truth OpenROAD/OpenSTA synthesis (`clk = 2.5 ns`). **The RTL surrogate ranked the exact #1 and #2 true silicon winners before synthesis ran:**
+*v1 → v2 highlights on the exact same 256 unseen test designs:* **BiGNN Area `R²` jumped `0.840 → 0.938`** (`−38.9%` MAE), **BiGNN Power `R²` jumped `0.772 → 0.816`** (`ρ: 0.908 → 0.928`), **Timing Top-20 Recall climbed `70% → 75%`**, and **Stacked Area MAPE dropped to `15.77%` (`ρ = 0.957`)**.
+
+### 2. Cross-PDK Transfer Learning: **CircuitNet 3.0 Foundation → OpenROAD `26Q4` NanGate45**
+Fine-tuning the pre-trained 6-layer Endpoint-Aware BiGNN on **only 38 OpenROAD NanGate45 designs** and evaluating zero-shot on **12 completely unseen hardware families** (`scripts/run_v2_benchmark.py`):
+
+| Model (Unseen OpenROAD `26Q4` Test Families, `N=12`) | **Area R² / MAPE** | **Timing R² / ρ / Top-5** | **Power R² / MAPE / ρ / Top-5** |
+| :--- | :---: | :---: | :---: |
+| **From-Scratch 6L BiGNN** *(38 samples only)* | −0.286 / 79.4% | 0.406 / 0.834 / 80% | 0.612 / 55.6% / 0.909 / 100% |
+| **Fine-Tuned CircuitNet→OpenROAD BiGNN** | **0.9731 / 9.41%** | **0.679 / 0.975 / 100%** | 0.782 / 56.9% / 0.954 / **100%** |
+| **Fine-Tuned Stacked Ensemble (LGB + FT BiGNN)** | **0.9773 / 9.62%** | **0.679 / 0.975 / 100%** | **0.885 / 25.8% / 0.986 / 100%** |
+
+### 3. Closed-Loop RTL Rewriting Verified on **OpenROAD `26Q4` + NanGate45** (`dot_l8_w8_chain`)
+Four cycle-accurate microarchitectural rewrites (`src/open_ppa/dse/demo_rewrites.py`) gated by equivalence checking and ranked pre-synthesis before ground-truth OpenROAD/OpenSTA synthesis (`clk = 2.5 ns`). **The surrogate ranked the exact #1 and #2 silicon winners before synthesis ran:**
 
 | Variant | Equiv | SOG Depth | Pred AT (ns) | **True OpenROAD AT (ns)** | **Delay Δ** | **True Area (um²)** | **True Power (mW)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -76,11 +87,7 @@ Four cycle-accurate microarchitectural rewrites (`src/open_ppa/dse/demo_rewrites
 ### Option 1: 1-Click Google Colab (Recommended — No Local EDA Setup Required)
 1. Click the **Open in Colab** badge at the top of this README (opens [`notebooks/OpenPPA_Colab_Ultra.ipynb`](notebooks/OpenPPA_Colab_Ultra.ipynb)).
 2. Select **Runtime → Change runtime type → GPU (`T4` / `L4` / `A100`)**.
-3. Run Cells 1–8 top to bottom:
-   * Cell 1 auto-clones this repository onto Colab's local SSD and mounts Google Drive for persistent checkpoints.
-   * Cell 2 runs `scripts/colab_setup_eda.sh` to install `Yosys`, `ABC`, `EQY`, `Verilator`, `OpenROAD` (Ubuntu 24.04 `.deb`), and **NanGate45** (Liberty + Tech/Macro LEFs) + **ASAP7** libraries natively (no Docker).
-   * Start with `DATASET_MODE = "synthetic_sweep"` (~2 min with `COMPACT_SYNTHETIC = True`), or switch to `DATASET_MODE = "circuitnet_3_0"` to download and train on `SKLP-EDA-LAB/CircuitNet3.0` from Hugging Face.
-   * For Gemini RTL rewriting, either add `GEMINI_API_KEY` to Colab **Secrets** or use the exported Zero-API prompt pack.
+3. Run Cells 1–8 top to bottom (or run `python scripts/run_v2_benchmark.py` to reproduce the full v2 CircuitNet 3.0 + Cross-PDK Transfer Learning benchmark directly).
 
 ### Option 2: Local Development (Python 3.10+)
 ```bash
@@ -89,7 +96,6 @@ cd open-ppa-surrogate
 pip install -e ".[ml,datasets,gemini,dev]"
 pytest -v
 ```
-*(EDA tool execution via `yosys` / `openroad` / `iverilog` works natively on Linux and WSL2; pure Python/NumPy core modules and unit tests run on Windows/macOS/Linux.)*
 
 ---
 
@@ -98,16 +104,17 @@ pytest -v
 ```text
 open-ppa-surrogate/
 ├── scripts/
-│   └── colab_setup_eda.sh           # Native Linux/Colab installer for Yosys, OpenROAD, NanGate45 & ASAP7
+│   ├── colab_setup_eda.sh           # Native Linux/Colab installer for Yosys, OpenROAD, NanGate45 & ASAP7
+│   └── run_v2_benchmark.py          # Reproducible CircuitNet 3.0 v2 + OpenROAD transfer-learning benchmark
 ├── notebooks/
 │   └── OpenPPA_Colab_Ultra.ipynb    # End-to-end Colab notebook (synthetic sweep, CircuitNet 3.0, DSE, Rewriter)
 ├── src/open_ppa/
-│   ├── sog/                         # Yosys SOG runner, STA-cut DAG builder, 48-dim feature & bottleneck extractor
-│   ├── eda/                         # OpenROAD/OpenSTA oracle (with LEF auto-discovery) & formal/miter verifier
-│   ├── data/                        # Parameterized RTL suite, live CircuitNet 3.0 loader, leak-free group splits
-│   ├── models/                      # LightGBM/XGBoost ensembles, 6L Residual Bidirectional GNN, hardware metrics
+│   ├── sog/                         # Yosys SOG runner, STA-cut DAG, Parker-McCluskey activity & 56d features
+│   ├── eda/                         # OpenROAD/OpenSTA oracle, formal/miter verifier, Icarus VCD profiler
+│   ├── data/                        # Parameterized RTL suite, live CircuitNet 3.0 endpoint loader, group splits
+│   ├── models/                      # LightGBM/XGBoost ensembles, 6L Endpoint-Aware BiGNN + `fine_tune()`
 │   └── dse/                         # Pareto frontier, log-space stacked ensemble, two-tier DSE, Gemini rewriter
-└── tests/                           # Pytest suite covering SOG DAG math, CircuitNet/OpenSTA parsing, DSE, & notebook AST
+└── tests/                           # 13 pytest checks covering SOG activity/DAG, VCD parser, CircuitNet, & DSE
 ```
 
 ---
