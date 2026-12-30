@@ -1,14 +1,15 @@
-"""Run Yosys to convert RTL (.v/.sv) into a MasterRTL-style bit-level SOG JSON."""
+"""Run Yosys (with automatic `yosys-slang` SystemVerilog support) to convert RTL into bit-level SOG JSON."""
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Any, Iterable, Literal, Optional
 
 
 @dataclass
@@ -21,10 +22,97 @@ class YosysSOGResult:
     stdout: str
     stderr: str
     yosys_script: str
+    frontend_used: str = "read_verilog"
 
 
 def _escape_yosys_path(path: Path) -> str:
     return str(path.resolve()).replace("\\", "/")
+
+
+def _resolve_slang_plugin(yosys_bin: str = "yosys") -> Optional[str]:
+    """Locate `slang` plugin (`slang` or absolute `slang.so` in OSS CAD Suite)."""
+    resolved = shutil.which(yosys_bin)
+    if resolved is None:
+        return None
+    bin_dir = Path(resolved).resolve().parent
+    candidates = [
+        "slang",
+        str(bin_dir.parent / "share" / "yosys" / "plugins" / "slang.so"),
+        str(bin_dir.parent / "lib" / "yosys" / "plugins" / "slang.so"),
+        str(bin_dir.parent / "libexec" / "yosys" / "plugins" / "slang.so"),
+    ]
+    for cand in candidates:
+        if cand != "slang" and not Path(cand).exists():
+            continue
+        try:
+            proc = subprocess.run(
+                [resolved, "-q", "-m", cand, "-p", "help read_slang"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return cand
+        except Exception:
+            continue
+    return None
+
+
+def yosys_slang_available(yosys_bin: str = "yosys") -> bool:
+    """Check whether Yosys can load the `slang` SystemVerilog plugin (`read_slang`)."""
+    return _resolve_slang_plugin(yosys_bin) is not None
+
+
+def _build_read_commands(
+    rtl_paths: list[Path],
+    top_module: Optional[str],
+    include_dirs: Optional[Iterable[str | Path]],
+    defines: Optional[dict[str, str]],
+    use_slang: bool,
+    blackbox_modules: Optional[Iterable[str]] = None,
+    slang_plugin: str = "slang",
+) -> tuple[list[str], list[str]]:
+    """Return `(yosys_cli_extra_args, script_read_lines)` for either `read_slang` or `read_verilog -sv`."""
+    eff_defines = dict(defines or {})
+    if "SYNTHESIS" not in eff_defines:
+        eff_defines["SYNTHESIS"] = "1"
+
+    if use_slang:
+        inc_flags = [f"-I{_escape_yosys_path(Path(d))}" for d in (include_dirs or ())]
+        def_flags = [
+            f"-D{k}={v}" if v != "" else f"-D{k}" for k, v in eff_defines.items()
+        ]
+        top_flag = [f"--top {top_module}"] if top_module else []
+        # `--keep-hierarchy` preserves child modules until explicit flatten; `--ignore-unknown-modules`
+        # cleanly blackboxes foundry SRAM macros / external IPs (like Kunminghu SRAMTemplate_*).
+        slang_opts = [
+            "--keep-hierarchy",
+            "--ignore-unknown-modules",
+            "--allow-use-before-declare",
+            *top_flag,
+            *inc_flags,
+            *def_flags,
+            *(_escape_yosys_path(p) for p in rtl_paths),
+        ]
+        lines = ["read_slang " + " ".join(slang_opts)]
+        if blackbox_modules:
+            for mod in blackbox_modules:
+                lines.append(f"setattr -mod -set blackbox 1 {mod}")
+        return ["-m", slang_plugin], lines
+
+    inc_flags_s = " ".join(f"-I{_escape_yosys_path(Path(d))}" for d in (include_dirs or ()))
+    def_flags_s = " ".join(
+        f"-D{k}={v}" if v != "" else f"-D{k}" for k, v in eff_defines.items()
+    )
+    lines = [
+        f"read_verilog -sv {inc_flags_s} {def_flags_s} {_escape_yosys_path(p)}".strip()
+        for p in rtl_paths
+    ]
+    if blackbox_modules:
+        for mod in blackbox_modules:
+            lines.append(f"setattr -mod -set blackbox 1 {mod}")
+    return [], lines
 
 
 def rtl_to_sog_json(
@@ -34,14 +122,16 @@ def rtl_to_sog_json(
     include_dirs: Optional[Iterable[str | Path]] = None,
     defines: Optional[dict[str, str]] = None,
     use_abc_sog: bool = True,
+    use_slang: Literal["auto", "always", "never"] = "auto",
+    blackbox_modules: Optional[Iterable[str]] = None,
     yosys_bin: str = "yosys",
     timeout_sec: int = 120,
 ) -> YosysSOGResult:
     """Elaborate Verilog/SystemVerilog RTL into a bit-level Simple Operator Graph JSON.
 
-    Follows the MasterRTL / RTL-Timer paradigm: transforms RTL into technology-independent
-    single-bit operators ($_AND_, $_OR_, $_XOR_, $_NOT_, $_MUX_, $_DFF_*, etc.) without
-    running slow standard-cell technology mapping or physical implementation.
+    Supports modern SystemVerilog (including Chisel/CIRCT-generated Kunminghu-v3 `.sv`) via
+    `yosys-slang` (`read_slang`) when `use_slang="auto"` (default) or `"always"`, with
+    automatic fallback to native `read_verilog -sv`.
     """
     resolved_bin = shutil.which(yosys_bin)
     if resolved_bin is None:
@@ -60,26 +150,206 @@ def rtl_to_sog_json(
     out_path = Path(output_json)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    inc_flags = ""
-    if include_dirs:
-        inc_flags = " ".join(f"-I{_escape_yosys_path(Path(d))}" for d in include_dirs)
-    def_flags = ""
-    if defines:
-        def_flags = " ".join(
-            f"-D{k}={v}" if v != "" else f"-D{k}" for k, v in defines.items()
+    has_sv = any(p.suffix.lower() == ".sv" for p in rtl_paths)
+    slang_plugin = _resolve_slang_plugin(yosys_bin) if (use_slang == "always" or (use_slang == "auto" and has_sv)) else None
+    want_slang = (use_slang == "always") or (slang_plugin is not None)
+    attempts = [True, False] if (want_slang and use_slang == "auto") else [want_slang]
+
+    last_err = ""
+    for try_slang in attempts:
+        cli_extra, read_lines = _build_read_commands(
+            rtl_paths=rtl_paths,
+            top_module=top_module,
+            include_dirs=include_dirs,
+            defines=defines,
+            use_slang=try_slang,
+            blackbox_modules=blackbox_modules,
+            slang_plugin=slang_plugin or "slang",
         )
+        lines = list(read_lines)
+        if top_module:
+            lines.append(f"hierarchy -check -top {top_module}")
+        else:
+            lines.append("hierarchy -check -auto-top")
 
-    lines: list[str] = []
-    for p in rtl_paths:
-        lines.append(f"read_verilog -sv {inc_flags} {def_flags} {_escape_yosys_path(p)}".strip())
+        lines.extend(
+            [
+                "proc",
+                "flatten",
+                "opt -fast",
+                "memory -nomap",
+                "opt -fast",
+                "techmap",
+                "opt -fast",
+            ]
+        )
+        if use_abc_sog:
+            lines.append("abc -g AND,NAND,OR,NOR,XOR,XNOR,MUX")
+        lines.extend(["opt_clean -purge", f"write_json {_escape_yosys_path(out_path)}"])
+        script_text = "\n".join(lines) + "\n"
 
-    if top_module:
-        lines.append(f"hierarchy -check -top {top_module}")
-    else:
-        lines.append("hierarchy -check -auto-top")
+        t0 = time.perf_counter()
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".ys", delete=False) as tf:
+            tf.write(script_text)
+            script_path = Path(tf.name)
 
-    lines.extend(
-        [
+        try:
+            proc = subprocess.run(
+                [resolved_bin, "-q", *cli_extra, "-s", str(script_path)],
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+        finally:
+            script_path.unlink(missing_ok=True)
+
+        elapsed = time.perf_counter() - t0
+        if proc.returncode == 0 and out_path.exists():
+            return YosysSOGResult(
+                sog_json_path=out_path,
+                top_module=top_module,
+                elapsed_sec=elapsed,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+                yosys_script=script_text,
+                frontend_used="read_slang" if try_slang else "read_verilog",
+            )
+        last_err = f"frontend={'read_slang' if try_slang else 'read_verilog'} (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout[-1200:]}"
+
+    raise RuntimeError(f"Yosys SOG extraction failed.\n{last_err}")
+
+
+def elaborate_hierarchy_json(
+    rtl_files: Iterable[str | Path],
+    output_json: str | Path,
+    top_module: Optional[str] = None,
+    include_dirs: Optional[Iterable[str | Path]] = None,
+    defines: Optional[dict[str, str]] = None,
+    use_slang: Literal["auto", "always", "never"] = "auto",
+    yosys_bin: str = "yosys",
+    timeout_sec: int = 180,
+) -> YosysSOGResult:
+    """Elaborate a multi-module SoC/CPU WITHOUT flattening so the hierarchical partitioner
+    can inspect submodules, blackbox SRAM macros, and score each leaf block independently.
+    """
+    resolved_bin = shutil.which(yosys_bin)
+    if resolved_bin is None:
+        raise FileNotFoundError(f"Could not find '{yosys_bin}' on PATH.")
+
+    rtl_paths = [Path(p) for p in rtl_files]
+    out_path = Path(output_json)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    has_sv = any(p.suffix.lower() == ".sv" for p in rtl_paths)
+    slang_plugin = _resolve_slang_plugin(yosys_bin) if (use_slang == "always" or (use_slang == "auto" and has_sv)) else None
+    want_slang = (use_slang == "always") or (slang_plugin is not None)
+    attempts = [True, False] if (want_slang and use_slang == "auto") else [want_slang]
+
+    last_err = ""
+    for try_slang in attempts:
+        cli_extra, read_lines = _build_read_commands(
+            rtl_paths=rtl_paths,
+            top_module=top_module,
+            include_dirs=include_dirs,
+            defines=defines,
+            use_slang=try_slang,
+            slang_plugin=slang_plugin or "slang",
+        )
+        lines = list(read_lines)
+        if top_module:
+            lines.append(f"hierarchy -top {top_module}")
+        else:
+            lines.append("hierarchy -auto-top")
+        lines.extend(["proc", "opt_clean", f"write_json {_escape_yosys_path(out_path)}"])
+        script_text = "\n".join(lines) + "\n"
+
+        t0 = time.perf_counter()
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".ys", delete=False) as tf:
+            tf.write(script_text)
+            script_path = Path(tf.name)
+
+        try:
+            proc = subprocess.run(
+                [resolved_bin, "-q", *cli_extra, "-s", str(script_path)],
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+        finally:
+            script_path.unlink(missing_ok=True)
+
+        elapsed = time.perf_counter() - t0
+        if proc.returncode == 0 and out_path.exists():
+            return YosysSOGResult(
+                sog_json_path=out_path,
+                top_module=top_module,
+                elapsed_sec=elapsed,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+                yosys_script=script_text,
+                frontend_used="read_slang" if try_slang else "read_verilog",
+            )
+        last_err = f"frontend={'read_slang' if try_slang else 'read_verilog'} (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout[-1200:]}"
+
+    raise RuntimeError(f"Yosys hierarchical elaboration failed.\n{last_err}")
+
+
+def json_module_to_sog_json(
+    hier_data: dict[str, Any],
+    module_name: str,
+    output_json: str | Path,
+    blackbox_modules: Optional[Iterable[str]] = None,
+    use_abc_sog: bool = True,
+    yosys_bin: str = "yosys",
+    timeout_sec: int = 120,
+) -> YosysSOGResult:
+    """Convert a single module (including Yosys `$paramod\\...` specializations) from an already-
+    elaborated hierarchy JSON into a bit-level ABC Simple Operator Graph JSON.
+
+    Renames the selected root to `openppa_leaf_top` inside a minimal sub-hierarchy JSON so
+    parameterized module names with backslashes/quotes never break Yosys CLI parsing.
+    """
+    resolved_bin = shutil.which(yosys_bin)
+    if resolved_bin is None:
+        raise FileNotFoundError(f"Could not find '{yosys_bin}' on PATH.")
+
+    all_mods: dict[str, Any] = hier_data.get("modules", {})
+    if module_name not in all_mods:
+        raise KeyError(f"Module '{module_name}' not found in hierarchy JSON.")
+
+    bb_set = set(blackbox_modules or ())
+    sub_mods: dict[str, Any] = {}
+    queue = [module_name]
+    visited: set[str] = set()
+    while queue:
+        cur = queue.pop()
+        if cur in visited or cur not in all_mods:
+            continue
+        visited.add(cur)
+        mcopy = json.loads(json.dumps(all_mods[cur]))
+        if cur in bb_set:
+            mcopy.setdefault("attributes", {})["blackbox"] = "00000000000000000000000000000001"
+            mcopy["cells"] = {}
+        else:
+            for cdata in mcopy.get("cells", {}).values():
+                ctype = cdata.get("type", "")
+                if ctype in all_mods and ctype not in visited:
+                    queue.append(ctype)
+        target_key = "openppa_leaf_top" if cur == module_name else cur
+        sub_mods[target_key] = mcopy
+
+    out_path = Path(output_json)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory() as td:
+        in_json = Path(td) / "sub_hier.json"
+        in_json.write_text(json.dumps({"creator": "open-ppa-sub", "modules": sub_mods}), encoding="utf-8")
+
+        lines = [
+            f"read_json {_escape_yosys_path(in_json)}",
+            "hierarchy -check -top openppa_leaf_top",
             "proc",
             "flatten",
             "opt -fast",
@@ -88,24 +358,14 @@ def rtl_to_sog_json(
             "techmap",
             "opt -fast",
         ]
-    )
-    if use_abc_sog:
-        # Light tech-independent bit-level normalization into simple operators
-        lines.append("abc -g AND,NAND,OR,NOR,XOR,XNOR,MUX")
-    lines.extend(
-        [
-            "opt_clean -purge",
-            f"write_json {_escape_yosys_path(out_path)}",
-        ]
-    )
-    script_text = "\n".join(lines) + "\n"
+        if use_abc_sog:
+            lines.append("abc -g AND,NAND,OR,NOR,XOR,XNOR,MUX")
+        lines.extend(["opt_clean -purge", f"write_json {_escape_yosys_path(out_path)}"])
+        script_text = "\n".join(lines) + "\n"
+        script_path = Path(td) / "sub_sog.ys"
+        script_path.write_text(script_text, encoding="utf-8")
 
-    t0 = time.perf_counter()
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".ys", delete=False) as tf:
-        tf.write(script_text)
-        script_path = Path(tf.name)
-
-    try:
+        t0 = time.perf_counter()
         proc = subprocess.run(
             [resolved_bin, "-q", "-s", str(script_path)],
             capture_output=True,
@@ -113,21 +373,20 @@ def rtl_to_sog_json(
             timeout=timeout_sec,
             check=False,
         )
-    finally:
-        script_path.unlink(missing_ok=True)
+        elapsed = time.perf_counter() - t0
 
-    elapsed = time.perf_counter() - t0
     if proc.returncode != 0 or not out_path.exists():
         raise RuntimeError(
-            f"Yosys SOG extraction failed (exit {proc.returncode}).\n"
-            f"STDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout[-1500:]}"
+            f"Yosys sub-JSON SOG extraction failed for '{module_name}' (exit {proc.returncode}):\n"
+            f"{proc.stderr}\n{proc.stdout[-800:]}"
         )
 
     return YosysSOGResult(
         sog_json_path=out_path,
-        top_module=top_module,
+        top_module="openppa_leaf_top",
         elapsed_sec=elapsed,
         stdout=proc.stdout,
         stderr=proc.stderr,
         yosys_script=script_text,
+        frontend_used="read_json",
     )
