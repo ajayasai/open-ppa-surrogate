@@ -108,6 +108,32 @@ def main() -> None:
             work_dir=Path("/content/tmp_v3_ibex_sv2v_hier"),
         )
         ib_pred_s = time.perf_counter() - t0
+        print(
+            f"\n[lowRISC Ibex SV ({ib_rep.frontend_used}) SURROGATE DONE in {ib_pred_s:.2f}s] "
+            f"Modules={ib_rep.unique_logic_modules} ({ib_rep.total_logic_instances} inst) | "
+            f"Pred Area={ib_rep.logic_area_um2:.1f} um2 | Est Core AT={ib_rep.estimated_core_arrival_ns:.3f} ns "
+            f"(worst blk={ib_rep.worst_block_arrival_ns:.3f} ns, crit={ib_rep.critical_block}) | "
+            f"Pred Power={ib_rep.total_power_mw:.3f} mW",
+            flush=True,
+        )
+        ibex_res = {
+            "status": "surrogate_ok_openroad_pending",
+            "frontend_used": ib_rep.frontend_used,
+            "files_used": len(ib_files),
+            "pred_sec": round(ib_pred_s, 2),
+            "unique_logic_modules": ib_rep.unique_logic_modules,
+            "total_logic_instances": ib_rep.total_logic_instances,
+            "pred_logic_area_um2": ib_rep.logic_area_um2,
+            "pred_worst_block_at_ns": ib_rep.worst_block_arrival_ns,
+            "pred_core_at_ns": ib_rep.estimated_core_arrival_ns,
+            "pred_fmax_ghz": ib_rep.estimated_fmax_ghz,
+            "pred_power_mw": ib_rep.total_power_mw,
+            "critical_block": ib_rep.critical_block,
+            "top_blocks": [
+                {"module": b.module_name, "count": b.instance_count, "nodes": b.sog_nodes, "area": b.total_area_um2, "at_ns": b.pred_arrival_ns, "pwr_mw": b.total_power_mw}
+                for b in ib_rep.logic_blocks[:10]
+            ],
+        }
 
         t1 = time.perf_counter()
         ib_lbl = oracle_7nm.evaluate(
@@ -119,44 +145,33 @@ def main() -> None:
             include_dirs=ib_incs,
             use_slang="auto",
             work_dir=Path("/content/tmp_v3_ibex_sv2v_eda"),
-            timeout_sec=180,
+            timeout_sec=420,
         )
         ib_or_s = time.perf_counter() - t1
-        ibex_res = {
-            "status": "ok",
-            "frontend_used": ib_rep.frontend_used,
-            "files_used": len(ib_files),
-            "pred_sec": round(ib_pred_s, 2),
-            "openroad_sec": round(ib_or_s, 2),
-            "speedup_x": round(ib_or_s / max(ib_pred_s, 0.01), 1),
-            "unique_logic_modules": ib_rep.unique_logic_modules,
-            "total_logic_instances": ib_rep.total_logic_instances,
-            "pred_logic_area_um2": ib_rep.logic_area_um2,
-            "true_openroad_area_um2": round(ib_lbl.area_um2, 2),
-            "area_err_pct": round(abs(ib_rep.logic_area_um2 - ib_lbl.area_um2) / max(ib_lbl.area_um2, 1e-3) * 100.0, 1),
-            "pred_worst_block_at_ns": ib_rep.worst_block_arrival_ns,
-            "pred_core_at_ns": ib_rep.estimated_core_arrival_ns,
-            "true_openroad_at_ns": round(ib_lbl.arrival_time_ns, 4),
-            "at_err_pct": round(abs(ib_rep.estimated_core_arrival_ns - ib_lbl.arrival_time_ns) / max(ib_lbl.arrival_time_ns, 1e-3) * 100.0, 1),
-            "pred_power_mw": ib_rep.total_power_mw,
-            "true_openroad_power_mw": round(ib_lbl.total_power_mw, 5),
-            "power_err_pct": round(abs(ib_rep.total_power_mw - ib_lbl.total_power_mw) / max(ib_lbl.total_power_mw, 1e-5) * 100.0, 1),
-            "critical_block": ib_rep.critical_block,
-            "top_blocks": [
-                {"module": b.module_name, "count": b.instance_count, "nodes": b.sog_nodes, "area": b.total_area_um2, "at_ns": b.pred_arrival_ns, "pwr_mw": b.total_power_mw}
-                for b in ib_rep.logic_blocks[:8]
-            ],
-        }
+        ibex_res.update(
+            {
+                "status": "ok",
+                "openroad_sec": round(ib_or_s, 2),
+                "speedup_x": round(ib_or_s / max(ib_pred_s, 0.01), 1),
+                "true_openroad_area_um2": round(ib_lbl.area_um2, 2),
+                "area_err_pct": round(abs(ib_rep.logic_area_um2 - ib_lbl.area_um2) / max(ib_lbl.area_um2, 1e-3) * 100.0, 1),
+                "true_openroad_at_ns": round(ib_lbl.arrival_time_ns, 4),
+                "at_err_pct": round(abs(ib_rep.estimated_core_arrival_ns - ib_lbl.arrival_time_ns) / max(ib_lbl.arrival_time_ns, 1e-3) * 100.0, 1),
+                "true_openroad_power_mw": round(ib_lbl.total_power_mw, 5),
+                "power_err_pct": round(abs(ib_rep.total_power_mw - ib_lbl.total_power_mw) / max(ib_lbl.total_power_mw, 1e-5) * 100.0, 1),
+                "flow_stage": ib_lbl.flow_stage,
+            }
+        )
         print(
-            f"\n[lowRISC Ibex SV ({ib_rep.frontend_used})] Pred={ib_pred_s:.2f}s vs OpenROAD={ib_or_s:.2f}s ({ibex_res['speedup_x']}x faster) | "
+            f"[lowRISC Ibex SV ({ib_rep.frontend_used}) VALIDATED] Pred={ib_pred_s:.2f}s vs OpenROAD={ib_or_s:.2f}s ({ibex_res['speedup_x']}x faster) | "
             f"Area {ib_rep.logic_area_um2:.1f} vs {ib_lbl.area_um2:.1f} um2 ({ibex_res['area_err_pct']}%) | "
             f"AT {ib_rep.estimated_core_arrival_ns:.3f} vs {ib_lbl.arrival_time_ns:.3f} ns ({ibex_res['at_err_pct']}%) | "
             f"Pwr {ib_rep.total_power_mw:.3f} vs {ib_lbl.total_power_mw:.3f} mW ({ibex_res['power_err_pct']}%)",
             flush=True,
         )
     except Exception as exc:
-        ibex_res = {"status": f"error: {str(exc)[:800]}"}
-        print("Ibex error:", str(exc)[:600], flush=True)
+        ibex_res["openroad_error"] = str(exc)[:500]
+        print("Ibex OpenROAD note:", str(exc)[:500], flush=True)
 
     # -------------------------------------------------------------------------
     # 2. Verify native `read_slang` on KMHv3_CoreSlice.sv as well (~3s!)
