@@ -598,6 +598,11 @@ def main() -> None:
                 work_dir=Path("/content/tmp_riscv32i_eda"),
             )
             rv_or_sec = time.perf_counter() - t_rv_or
+            # Also print the riscv.v header and critical path for transparency
+            rv_v_file = rv_dir / "riscv.v"
+            if rv_v_file.exists():
+                print("[Target B riscv.v header]:", rv_v_file.read_text(errors="ignore")[:300].replace("\n", " "), flush=True)
+            print("[Target B OpenSTA critical path]:\n" + (rv_lbl.critical_path_text or "(none)")[:900], flush=True)
             riscv_result = {
                 "status": "ok",
                 "core_name": f"ORFS riscv32i ({core_mod} core inside {rv_top})",

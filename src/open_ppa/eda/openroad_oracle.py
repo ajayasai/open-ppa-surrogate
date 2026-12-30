@@ -407,7 +407,11 @@ class OpenROADOracle:
                 [
                     f"read_verilog {_escape_path(netlist_path)}",
                     f"link_design {top_module}",
-                    f"set clk_ports [get_ports -quiet {{{clock_port}}}]",
+                    "set clk_ports {}",
+                    f"foreach cname [list {{{clock_port}}} clk clock clk_i CLK CLOCK clk_in] {{",
+                    "  set _p [get_ports -quiet $cname]",
+                    "  if {[llength $_p] > 0} { set clk_ports $_p; break }",
+                    "}",
                     "if {[llength $clk_ports] > 0} {",
                     f"  create_clock -name core_clk -period {clk_lib:.4f} $clk_ports",
                     "  set all_in [all_inputs]",
