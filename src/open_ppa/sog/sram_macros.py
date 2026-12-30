@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 _SRAM_NAME_RE = re.compile(
-    r"(?:sramtemplate|sram_array|fakeram|sram_sp|sram_dp|sram_|_sram|rf_array|tag_array|data_array|array_\d+p)",
+    r"(?:sramtemplate|sram_array|fakeram|syncspram|spram|dpram|sram_sp|sram_dp|sram_|_sram|rf_array|tag_array|data_array|array_\d+p)",
     re.IGNORECASE,
 )
 _DIM_RE = re.compile(r"(?:^|[^0-9])(\d+)\s*[xX]\s*(\d+)(?:[^0-9]|$)")

@@ -80,3 +80,15 @@ def test_slang_read_command_generation(tmp_path: Path) -> None:
     assert "-DSYNTHESIS=1" in lines[0]
     assert "--ignore-unknown-modules" in lines[0]
     assert "setattr -mod -set blackbox 1 SRAMTemplate_512x256_1rw" in lines
+
+    # Native built-in slang (Yosys 0.67+ / OSS CAD Suite) passes NO `-m` flag
+    cli_builtin, lines_builtin = _build_read_commands(
+        rtl_paths=[sv],
+        top_module="XSCore",
+        include_dirs=[tmp_path],
+        defines=None,
+        use_slang=True,
+        slang_plugin="builtin",
+    )
+    assert cli_builtin == []
+    assert lines_builtin[0].startswith("read_slang ")

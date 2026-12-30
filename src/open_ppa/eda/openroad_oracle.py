@@ -344,6 +344,9 @@ class OpenROADOracle:
         design_id: str,
         clock_period_ns: float = 5.0,
         clock_port: str = "clk",
+        include_dirs: Optional[Iterable[str | Path]] = None,
+        defines: Optional[dict[str, str]] = None,
+        use_slang: str = "auto",
         work_dir: Optional[str | Path] = None,
         timeout_sec: int = 180,
     ) -> PPALabel:
@@ -385,29 +388,54 @@ class OpenROADOracle:
                 ys_lib_flag = f"-liberty {_escape_path(primary_lib)}"
             abc_delay_ps = max(int(clock_period_ns * 1000.0), 100)
 
-            ys_lines = [f"read_verilog -sv {_escape_path(p)}" for p in rtl_paths]
-            ys_lines.extend(
-                [
-                    f"hierarchy -check -top {top_module}",
-                    "proc; flatten; opt",
-                    "fsm; opt; memory; opt",
-                    "techmap; opt",
-                    f"dfflibmap {ys_lib_flag}",
-                    f"abc -D {abc_delay_ps} {ys_lib_flag}",
-                    "opt_clean -purge",
-                    f"stat {ys_lib_flag}",
-                    f"write_verilog -noattr -noexpr {_escape_path(netlist_path)}",
-                ]
-            )
-            ys_path.write_text("\n".join(ys_lines) + "\n", encoding="utf-8")
+            from open_ppa.sog.yosys_runner import _build_read_commands, _resolve_slang_plugin
 
-            ys_proc = subprocess.run(
-                [yosys_path, "-q", "-s", str(ys_path)],
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-                check=False,
+            has_sv = any(p.suffix.lower() == ".sv" for p in rtl_paths)
+            slang_plugin = (
+                _resolve_slang_plugin(self.yosys_bin)
+                if (use_slang == "always" or (use_slang == "auto" and has_sv))
+                else None
             )
+            want_slang = (use_slang == "always") or (slang_plugin is not None)
+            attempts = [True, False] if (want_slang and use_slang == "auto") else [want_slang]
+
+            ys_proc = None
+            for try_slang in attempts:
+                cli_extra, read_lines = _build_read_commands(
+                    rtl_paths=rtl_paths,
+                    top_module=top_module,
+                    include_dirs=include_dirs,
+                    defines=defines,
+                    use_slang=try_slang,
+                    slang_plugin=slang_plugin or "builtin",
+                )
+                ys_lines = list(read_lines)
+                ys_lines.extend(
+                    [
+                        f"hierarchy -check -top {top_module}",
+                        "proc; flatten; opt",
+                        "fsm; opt; memory; opt",
+                        "techmap; opt",
+                        f"dfflibmap {ys_lib_flag}",
+                        f"abc -D {abc_delay_ps} {ys_lib_flag}",
+                        "opt_clean -purge",
+                        f"stat {ys_lib_flag}",
+                        f"write_verilog -noattr -noexpr {_escape_path(netlist_path)}",
+                    ]
+                )
+                ys_path.write_text("\n".join(ys_lines) + "\n", encoding="utf-8")
+
+                ys_proc = subprocess.run(
+                    [yosys_path, "-q", *cli_extra, "-s", str(ys_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                    check=False,
+                )
+                if ys_proc.returncode == 0 and netlist_path.exists():
+                    break
+
+            assert ys_proc is not None
             if ys_proc.returncode != 0 or not netlist_path.exists():
                 raise RuntimeError(
                     f"Yosys tech-mapping failed for {design_id} (exit {ys_proc.returncode}):\n"

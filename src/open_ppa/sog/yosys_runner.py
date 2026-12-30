@@ -29,11 +29,35 @@ def _escape_yosys_path(path: Path) -> str:
     return str(path.resolve()).replace("\\", "/")
 
 
+_SLANG_CACHE: dict[str, Optional[str]] = {}
+
+
 def _resolve_slang_plugin(yosys_bin: str = "yosys") -> Optional[str]:
-    """Locate `slang` plugin (`slang` or absolute `slang.so` in OSS CAD Suite)."""
+    """Locate `read_slang` support: returns `"builtin"` for Yosys 0.67+ with native slang
+    (e.g. OSS CAD Suite), or a `-m` plugin path/name (`"slang"` / `.../slang.so`), or `None`.
+    """
     resolved = shutil.which(yosys_bin)
     if resolved is None:
         return None
+    if resolved in _SLANG_CACHE:
+        return _SLANG_CACHE[resolved]
+
+    # 1. Native built-in `read_slang` (Yosys 0.67+ / OSS CAD Suite; passing `-m slang` fails!)
+    try:
+        proc = subprocess.run(
+            [resolved, "-q", "-p", "help read_slang"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0:
+            _SLANG_CACHE[resolved] = "builtin"
+            return "builtin"
+    except Exception:
+        pass
+
+    # 2. Dynamic `-m slang` plugin fallback (older Yosys / standalone yosys-slang builds)
     bin_dir = Path(resolved).resolve().parent
     candidates = [
         "slang",
@@ -53,15 +77,29 @@ def _resolve_slang_plugin(yosys_bin: str = "yosys") -> Optional[str]:
                 check=False,
             )
             if proc.returncode == 0:
+                _SLANG_CACHE[resolved] = cand
                 return cand
         except Exception:
             continue
+    _SLANG_CACHE[resolved] = None
     return None
 
 
 def yosys_slang_available(yosys_bin: str = "yosys") -> bool:
     """Check whether Yosys can load the `slang` SystemVerilog plugin (`read_slang`)."""
     return _resolve_slang_plugin(yosys_bin) is not None
+
+
+def _order_sv_files(rtl_paths: list[Path]) -> list[Path]:
+    """Place SystemVerilog package / header / typedef files first so `read_slang` and
+    `read_verilog -sv` resolve `import *_pkg::*;` before dependent modules.
+    """
+    def _rank(p: Path) -> tuple[int, str]:
+        name = p.name.lower()
+        if any(tok in name for tok in ("_pkg", "pkg.", "package", "_defs", "_types", "defines")):
+            return (0, name)
+        return (1, name)
+    return sorted(rtl_paths, key=_rank)
 
 
 def _build_read_commands(
@@ -74,6 +112,7 @@ def _build_read_commands(
     slang_plugin: str = "slang",
 ) -> tuple[list[str], list[str]]:
     """Return `(yosys_cli_extra_args, script_read_lines)` for either `read_slang` or `read_verilog -sv`."""
+    ordered_paths = _order_sv_files(rtl_paths)
     eff_defines = dict(defines or {})
     if "SYNTHESIS" not in eff_defines:
         eff_defines["SYNTHESIS"] = "1"
@@ -93,13 +132,14 @@ def _build_read_commands(
             *top_flag,
             *inc_flags,
             *def_flags,
-            *(_escape_yosys_path(p) for p in rtl_paths),
+            *(_escape_yosys_path(p) for p in ordered_paths),
         ]
         lines = ["read_slang " + " ".join(slang_opts)]
         if blackbox_modules:
             for mod in blackbox_modules:
                 lines.append(f"setattr -mod -set blackbox 1 {mod}")
-        return ["-m", slang_plugin], lines
+        cli_extra = [] if slang_plugin == "builtin" else ["-m", slang_plugin]
+        return cli_extra, lines
 
     inc_flags_s = " ".join(f"-I{_escape_yosys_path(Path(d))}" for d in (include_dirs or ()))
     def_flags_s = " ".join(
@@ -107,7 +147,7 @@ def _build_read_commands(
     )
     lines = [
         f"read_verilog -sv {inc_flags_s} {def_flags_s} {_escape_yosys_path(p)}".strip()
-        for p in rtl_paths
+        for p in ordered_paths
     ]
     if blackbox_modules:
         for mod in blackbox_modules:
