@@ -357,14 +357,13 @@ def main() -> None:
         m_gnn = GNNPPASurrogate.load(base_ckpt)
         hist = m_gnn.fine_tune(
             tr_v3,
-            val_samples=va_v3,
+            target_val_samples=va_v3,
             epochs=90,
             batch_size=12,
             lr=3.5e-4,
             backbone_lr_mult=0.25,
             patience=18,
             checkpoint_path=ft_ckpt,
-            use_amp=True,
             verbose=False,
         )
         print(
