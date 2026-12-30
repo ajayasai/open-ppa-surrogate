@@ -32,9 +32,19 @@ def _escape_yosys_path(path: Path) -> str:
 _SLANG_CACHE: dict[str, Optional[str]] = {}
 
 
+def _help_has_read_slang(proc: subprocess.CompletedProcess[str]) -> bool:
+    if proc.returncode != 0:
+        return False
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    low = combined.lower()
+    if "no help message" in low or "no such command" in low:
+        return False
+    return ("read_slang" in low) and ("usage:" in low or "--top" in low or "slang" in low)
+
+
 def _resolve_slang_plugin(yosys_bin: str = "yosys") -> Optional[str]:
-    """Locate `read_slang` support: returns `"builtin"` for Yosys 0.67+ with native slang
-    (e.g. OSS CAD Suite), or a `-m` plugin path/name (`"slang"` / `.../slang.so`), or `None`.
+    """Locate `read_slang` support: returns `"builtin"` for Yosys 0.67+ with native slang,
+    or a `-m` plugin path/name (`"slang"` / `.../slang.so`), or `None`.
     """
     resolved = shutil.which(yosys_bin)
     if resolved is None:
@@ -42,22 +52,22 @@ def _resolve_slang_plugin(yosys_bin: str = "yosys") -> Optional[str]:
     if resolved in _SLANG_CACHE:
         return _SLANG_CACHE[resolved]
 
-    # 1. Native built-in `read_slang` (Yosys 0.67+ / OSS CAD Suite; passing `-m slang` fails!)
+    # 1. Native built-in `read_slang` (do NOT pass `-q` because `-q` suppresses `help` output!)
     try:
         proc = subprocess.run(
-            [resolved, "-q", "-p", "help read_slang"],
+            [resolved, "-p", "help read_slang"],
             capture_output=True,
             text=True,
             timeout=10,
             check=False,
         )
-        if proc.returncode == 0:
+        if _help_has_read_slang(proc):
             _SLANG_CACHE[resolved] = "builtin"
             return "builtin"
     except Exception:
         pass
 
-    # 2. Dynamic `-m slang` plugin fallback (older Yosys / standalone yosys-slang builds)
+    # 2. Dynamic `-m slang` plugin fallback
     bin_dir = Path(resolved).resolve().parent
     candidates = [
         "slang",
@@ -70,19 +80,55 @@ def _resolve_slang_plugin(yosys_bin: str = "yosys") -> Optional[str]:
             continue
         try:
             proc = subprocess.run(
-                [resolved, "-q", "-m", cand, "-p", "help read_slang"],
+                [resolved, "-m", cand, "-p", "help read_slang"],
                 capture_output=True,
                 text=True,
                 timeout=10,
                 check=False,
             )
-            if proc.returncode == 0:
+            if _help_has_read_slang(proc):
                 _SLANG_CACHE[resolved] = cand
                 return cand
         except Exception:
             continue
     _SLANG_CACHE[resolved] = None
     return None
+
+
+def sv2v_available(sv2v_bin: str = "sv2v") -> bool:
+    """Return True if the `sv2v` IEEE 1800-2017 SystemVerilog-to-Verilog converter is on PATH."""
+    return shutil.which(sv2v_bin) is not None
+
+
+def convert_sv_with_sv2v(
+    rtl_paths: list[Path],
+    output_verilog: Path,
+    include_dirs: Optional[Iterable[str | Path]] = None,
+    defines: Optional[dict[str, str]] = None,
+    sv2v_bin: str = "sv2v",
+    timeout_sec: int = 90,
+) -> Path:
+    """Convert IEEE 1800-2017 SystemVerilog (packages, enums, structs, interfaces) to Verilog-2005 via `sv2v`."""
+    resolved = shutil.which(sv2v_bin)
+    if resolved is None:
+        raise FileNotFoundError(f"Could not find '{sv2v_bin}' on PATH.")
+    ordered = _order_sv_files(rtl_paths)
+    eff_defines = dict(defines or {})
+    if "SYNTHESIS" not in eff_defines:
+        eff_defines["SYNTHESIS"] = "1"
+    cmd = [resolved]
+    for d in (include_dirs or ()):
+        cmd.append(f"-I{Path(d).resolve()}")
+    for k, v in eff_defines.items():
+        cmd.append(f"-D{k}={v}" if v != "" else f"-D{k}")
+    cmd.extend(str(p.resolve()) for p in ordered)
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError(f"sv2v failed (exit {proc.returncode}):\n{proc.stderr[:1200]}")
+    output_verilog.parent.mkdir(parents=True, exist_ok=True)
+    output_verilog.write_text(proc.stdout, encoding="utf-8")
+    return output_verilog
 
 
 def yosys_slang_available(yosys_bin: str = "yosys") -> bool:
@@ -193,18 +239,38 @@ def rtl_to_sog_json(
     has_sv = any(p.suffix.lower() == ".sv" for p in rtl_paths)
     slang_plugin = _resolve_slang_plugin(yosys_bin) if (use_slang == "always" or (use_slang == "auto" and has_sv)) else None
     want_slang = (use_slang == "always") or (slang_plugin is not None)
-    attempts = [True, False] if (want_slang and use_slang == "auto") else [want_slang]
+
+    # 3-tier SystemVerilog frontend stack: read_slang -> read_verilog -sv -> sv2v + read_verilog
+    modes: list[str] = []
+    if want_slang:
+        modes.append("read_slang")
+    if use_slang != "always":
+        modes.append("read_verilog")
+        if has_sv and sv2v_available():
+            modes.append("sv2v+read_verilog")
 
     last_err = ""
-    for try_slang in attempts:
+    for mode in modes:
+        cur_paths = rtl_paths
+        sv2v_tmp: Optional[Path] = None
+        if mode == "sv2v+read_verilog":
+            try:
+                sv2v_tmp = out_path.parent / f"_sv2v_{out_path.stem}.v"
+                convert_sv_with_sv2v(rtl_paths, sv2v_tmp, include_dirs=include_dirs, defines=defines)
+                cur_paths = [sv2v_tmp]
+            except Exception as exc:
+                last_err += f"\nmode=sv2v failed: {exc}"
+                continue
+
+        try_slang = mode == "read_slang"
         cli_extra, read_lines = _build_read_commands(
-            rtl_paths=rtl_paths,
+            rtl_paths=cur_paths,
             top_module=top_module,
-            include_dirs=include_dirs,
+            include_dirs=None if sv2v_tmp else include_dirs,
             defines=defines,
             use_slang=try_slang,
             blackbox_modules=blackbox_modules,
-            slang_plugin=slang_plugin or "slang",
+            slang_plugin=slang_plugin or "builtin",
         )
         lines = list(read_lines)
         if top_module:
@@ -243,6 +309,8 @@ def rtl_to_sog_json(
             )
         finally:
             script_path.unlink(missing_ok=True)
+            if sv2v_tmp is not None:
+                sv2v_tmp.unlink(missing_ok=True)
 
         elapsed = time.perf_counter() - t0
         if proc.returncode == 0 and out_path.exists():
@@ -253,9 +321,9 @@ def rtl_to_sog_json(
                 stdout=proc.stdout,
                 stderr=proc.stderr,
                 yosys_script=script_text,
-                frontend_used="read_slang" if try_slang else "read_verilog",
+                frontend_used=mode,
             )
-        last_err = f"frontend={'read_slang' if try_slang else 'read_verilog'} (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout[-1200:]}"
+        last_err = f"frontend={mode} (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout[-1200:]}"
 
     raise RuntimeError(f"Yosys SOG extraction failed.\n{last_err}")
 
@@ -284,17 +352,36 @@ def elaborate_hierarchy_json(
     has_sv = any(p.suffix.lower() == ".sv" for p in rtl_paths)
     slang_plugin = _resolve_slang_plugin(yosys_bin) if (use_slang == "always" or (use_slang == "auto" and has_sv)) else None
     want_slang = (use_slang == "always") or (slang_plugin is not None)
-    attempts = [True, False] if (want_slang and use_slang == "auto") else [want_slang]
+
+    modes: list[str] = []
+    if want_slang:
+        modes.append("read_slang")
+    if use_slang != "always":
+        modes.append("read_verilog")
+        if has_sv and sv2v_available():
+            modes.append("sv2v+read_verilog")
 
     last_err = ""
-    for try_slang in attempts:
+    for mode in modes:
+        cur_paths = rtl_paths
+        sv2v_tmp: Optional[Path] = None
+        if mode == "sv2v+read_verilog":
+            try:
+                sv2v_tmp = out_path.parent / f"_sv2v_hier_{out_path.stem}.v"
+                convert_sv_with_sv2v(rtl_paths, sv2v_tmp, include_dirs=include_dirs, defines=defines)
+                cur_paths = [sv2v_tmp]
+            except Exception as exc:
+                last_err += f"\nmode=sv2v failed: {exc}"
+                continue
+
+        try_slang = mode == "read_slang"
         cli_extra, read_lines = _build_read_commands(
-            rtl_paths=rtl_paths,
+            rtl_paths=cur_paths,
             top_module=top_module,
-            include_dirs=include_dirs,
+            include_dirs=None if sv2v_tmp else include_dirs,
             defines=defines,
             use_slang=try_slang,
-            slang_plugin=slang_plugin or "slang",
+            slang_plugin=slang_plugin or "builtin",
         )
         lines = list(read_lines)
         if top_module:
@@ -319,6 +406,8 @@ def elaborate_hierarchy_json(
             )
         finally:
             script_path.unlink(missing_ok=True)
+            if sv2v_tmp is not None:
+                sv2v_tmp.unlink(missing_ok=True)
 
         elapsed = time.perf_counter() - t0
         if proc.returncode == 0 and out_path.exists():
@@ -329,9 +418,9 @@ def elaborate_hierarchy_json(
                 stdout=proc.stdout,
                 stderr=proc.stderr,
                 yosys_script=script_text,
-                frontend_used="read_slang" if try_slang else "read_verilog",
+                frontend_used=mode,
             )
-        last_err = f"frontend={'read_slang' if try_slang else 'read_verilog'} (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout[-1200:]}"
+        last_err = f"frontend={mode} (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout[-1200:]}"
 
     raise RuntimeError(f"Yosys hierarchical elaboration failed.\n{last_err}")
 

@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import tempfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Literal, Optional, Protocol, Sequence
@@ -271,17 +273,18 @@ def predict_hierarchical_ppa(
             clock_period_ns=clock_period_ns,
         )
 
-        # Extract SOG once per unique logic submodule type (memoized!)
+        # Extract SOG once per unique logic submodule type in parallel (memoized & multi-core!)
         from open_ppa.data.dataset import PPADatasetSample
 
-        unique_samples: list[PPADatasetSample] = []
-        unique_meta: list[tuple[str, int, int, int]] = []  # (mod_name, inst_count, nodes, depth)
+        sorted_items = sorted(logic_counts.items())
+        prefer_sub_json = len(sorted_items) > 6 or hier_res.frontend_used == "sv2v+read_verilog"
 
-        for idx, (mod_name, count) in enumerate(sorted(logic_counts.items())):
+        def _extract_one(item: tuple[int, tuple[str, int]]):
+            idx, (mod_name, count) = item
             safe_mod = re.sub(r"[^A-Za-z0-9_.-]+", "_", mod_name).strip("_")[:96] or f"blk_{idx}"
             sog_json = run_dir / f"sog_{idx}_{safe_mod}.json"
             sog = None
-            if not mod_name.startswith("$"):
+            if not prefer_sub_json and not mod_name.startswith("$"):
                 try:
                     rtl_to_sog_json(
                         rtl_files=rtl_list,
@@ -312,20 +315,34 @@ def predict_hierarchical_ppa(
                     sog = build_sog_from_yosys_json(hier_data, top_module=mod_name)
 
             if sog.num_nodes == 0:
-                continue
+                return None
             feats = extract_global_features(sog, clock_period_ns=clock_period_ns)
-            unique_samples.append(
-                PPADatasetSample(
-                    design_id=mod_name,
-                    source_group=mod_name,
-                    sog=sog,
-                    global_features=feats,
-                    targets=np.zeros(3, dtype=np.float32),
-                    clock_period_ns=clock_period_ns,
-                )
+            samp = PPADatasetSample(
+                design_id=mod_name,
+                source_group=mod_name,
+                sog=sog,
+                global_features=feats,
+                targets=np.zeros(3, dtype=np.float32),
+                clock_period_ns=clock_period_ns,
             )
             max_d = int(np.max(sog.fwd_depth)) if sog.num_nodes else 0
-            unique_meta.append((mod_name, count, sog.num_nodes, max_d))
+            return samp, (mod_name, count, sog.num_nodes, max_d)
+
+        n_workers = max(1, min(len(sorted_items), os.cpu_count() or 2, 8))
+        unique_samples: list[PPADatasetSample] = []
+        unique_meta: list[tuple[str, int, int, int]] = []  # (mod_name, inst_count, nodes, depth)
+        if n_workers > 1:
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                for res in pool.map(_extract_one, enumerate(sorted_items)):
+                    if res is not None:
+                        unique_samples.append(res[0])
+                        unique_meta.append(res[1])
+        else:
+            for item in enumerate(sorted_items):
+                res = _extract_one(item)
+                if res is not None:
+                    unique_samples.append(res[0])
+                    unique_meta.append(res[1])
 
         logic_blocks: list[LogicBlockEstimate] = []
         if unique_samples:

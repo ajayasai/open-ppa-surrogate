@@ -388,7 +388,12 @@ class OpenROADOracle:
                 ys_lib_flag = f"-liberty {_escape_path(primary_lib)}"
             abc_delay_ps = max(int(clock_period_ns * 1000.0), 100)
 
-            from open_ppa.sog.yosys_runner import _build_read_commands, _resolve_slang_plugin
+            from open_ppa.sog.yosys_runner import (
+                _build_read_commands,
+                _resolve_slang_plugin,
+                convert_sv_with_sv2v,
+                sv2v_available,
+            )
 
             has_sv = any(p.suffix.lower() == ".sv" for p in rtl_paths)
             slang_plugin = (
@@ -397,16 +402,32 @@ class OpenROADOracle:
                 else None
             )
             want_slang = (use_slang == "always") or (slang_plugin is not None)
-            attempts = [True, False] if (want_slang and use_slang == "auto") else [want_slang]
+            modes: list[str] = []
+            if want_slang:
+                modes.append("read_slang")
+            if use_slang != "always":
+                modes.append("read_verilog")
+                if has_sv and sv2v_available():
+                    modes.append("sv2v+read_verilog")
 
             ys_proc = None
-            for try_slang in attempts:
+            for mode in modes:
+                cur_paths = rtl_paths
+                sv2v_tmp: Optional[Path] = None
+                if mode == "sv2v+read_verilog":
+                    try:
+                        sv2v_tmp = run_dir / f"_sv2v_{top_module}.v"
+                        convert_sv_with_sv2v(rtl_paths, sv2v_tmp, include_dirs=include_dirs, defines=defines)
+                        cur_paths = [sv2v_tmp]
+                    except Exception:
+                        continue
+
                 cli_extra, read_lines = _build_read_commands(
-                    rtl_paths=rtl_paths,
+                    rtl_paths=cur_paths,
                     top_module=top_module,
-                    include_dirs=include_dirs,
+                    include_dirs=None if sv2v_tmp else include_dirs,
                     defines=defines,
-                    use_slang=try_slang,
+                    use_slang=(mode == "read_slang"),
                     slang_plugin=slang_plugin or "builtin",
                 )
                 ys_lines = list(read_lines)
