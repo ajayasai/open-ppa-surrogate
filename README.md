@@ -60,25 +60,35 @@ Trained on Google Colab Tesla T4 GPU with strict **source-group-level leak-free 
 
 *v1 → v2 highlights on the exact same 256 unseen test designs:* **BiGNN Area `R²` jumped `0.840 → 0.938`** (`−38.9%` MAE), **BiGNN Power `R²` jumped `0.772 → 0.816`** (`ρ: 0.908 → 0.928`), **Timing Top-20 Recall climbed `70% → 75%`**, and **Stacked Area MAPE dropped to `15.77%` (`ρ = 0.957`)**.
 
-### 2. Cross-PDK Transfer Learning: **CircuitNet 3.0 Foundation → OpenROAD `26Q4` NanGate45**
-Fine-tuning the pre-trained 6-layer Endpoint-Aware BiGNN on **only 38 OpenROAD NanGate45 designs** and evaluating zero-shot on **12 completely unseen hardware families** (`scripts/run_v2_benchmark.py`):
+### 2. Cross-Node & Cross-Flow Transfer Learning (**CircuitNet 3.0 45nm Foundation** → **OpenROAD `26Q4`**)
 
-| Model (Unseen OpenROAD `26Q4` Test Families, `N=12`) | **Area R² / MAPE** | **Timing R² / ρ / Top-5** | **Power R² / MAPE / ρ / Top-5** |
+Fine-tuning the pre-trained 6-layer Endpoint-Aware BiGNN on **only 38 target-PDK OpenROAD blocks** and evaluating **zero-shot on 12 completely unseen hardware families**:
+
+#### A. True Cross-Node Transfer: **45nm Planar (`CircuitNet 3.0`) → 7nm FinFET (`ASAP7`)** (`scripts/run_asap7_transfer.py`)
+| Model (12 Unseen **ASAP7 7nm FinFET** Blocks, `58/58` OpenROAD/OpenSTA) | **Area R² / MAPE / Top-5** | **Timing R² / MAPE / ρ / Top-5** | **Power R² / MAPE / ρ / Top-5** |
+| :--- | :---: | :---: | :---: |
+| **LightGBM SOG (7nm only, 38 train)** | 0.873 / 20.6% / 100% | 0.437 / 22.7% / 0.990 / 80% | 0.889 / 29.1% / 0.979 / 100% |
+| **From-Scratch 6L BiGNN (7nm only)** | 0.467 / 35.5% / 80% | 0.517 / 29.5% / 0.820 / 80% | 0.636 / 66.7% / 0.972 / 100% |
+| **45nm→7nm Fine-Tuned BiGNN** | 0.916 / 11.9% / **100%** | **0.9087 / 14.3% / 0.990 / 100%** | 0.648 / 64.5% / 0.940 / **100%** |
+| **45nm→7nm Fine-Tuned Stacked (LGB + FT BiGNN)** | **0.9975 / 6.51% / 100%** | **0.9050 / 14.6% / 0.990 / 100%** | **0.9079 / 16.2% / 0.965 / 100%** |
+
+#### B. Cross-Tool Transfer: **45nm (`CircuitNet 3.0`) → 45nm (`OpenROAD NanGate45`)** (`scripts/run_v2_benchmark.py`)
+| Model (12 Unseen **NanGate45** Blocks) | **Area R² / MAPE** | **Timing R² / ρ / Top-5** | **Power R² / MAPE / ρ / Top-5** |
 | :--- | :---: | :---: | :---: |
 | **From-Scratch 6L BiGNN** *(38 samples only)* | −0.286 / 79.4% | 0.406 / 0.834 / 80% | 0.612 / 55.6% / 0.909 / 100% |
 | **Fine-Tuned CircuitNet→OpenROAD BiGNN** | **0.9731 / 9.41%** | **0.679 / 0.975 / 100%** | 0.782 / 56.9% / 0.954 / **100%** |
 | **Fine-Tuned Stacked Ensemble (LGB + FT BiGNN)** | **0.9773 / 9.62%** | **0.679 / 0.975 / 100%** | **0.885 / 25.8% / 0.986 / 100%** |
 
-### 3. Closed-Loop RTL Rewriting Verified on **OpenROAD `26Q4` + NanGate45** (`dot_l8_w8_chain`)
-Four cycle-accurate microarchitectural rewrites (`src/open_ppa/dse/demo_rewrites.py`) gated by equivalence checking and ranked pre-synthesis before ground-truth OpenROAD/OpenSTA synthesis (`clk = 2.5 ns`). **The surrogate ranked the exact #1 and #2 silicon winners before synthesis ran:**
+### 3. Closed-Loop RTL Rewriting Across Nodes (**45nm NanGate45** vs. **7nm FinFET ASAP7**)
+Four cycle-accurate microarchitectural rewrites of `dot_l8_w8_chain` (`src/open_ppa/dse/demo_rewrites.py`) gated by equivalence checking and ranked pre-synthesis before ground-truth OpenROAD/OpenSTA synthesis. **Notably, the optimal RTL microarchitecture flipped between 45nm and 7nm — and each node-calibrated surrogate predicted the exact #1 and #2 silicon winners before synthesis ran:**
 
-| Variant | Equiv | SOG Depth | Pred AT (ns) | **True OpenROAD AT (ns)** | **Delay Δ** | **True Area (um²)** | **True Power (mW)** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `baseline_chain` | — | 46 | 1.618 | 1.801 | baseline | 4,156.0 | 1.5936 |
-| **`balanced_width_pruned_tree`** *(Surrogate #1)* | **PASS** | 39 | **1.403** | **1.312** | **−27.2%** (+37.3% Fmax) | 4,162.0 (+0.1%) | **1.5564 (−2.3%)** |
-| **`split_byte_parallel_tree`** *(Surrogate #2)* | **PASS** | **35** | **1.418** | **1.336** | **−25.8%** | 4,171.0 (+0.4%) | 1.5616 (−2.0%) |
-| `csa_4_2_symmetric_tree` | **PASS** | 41 | 1.521 | 1.338 | −25.7% | 4,162.0 (+0.1%) | 1.5807 (−0.8%) |
-| `wallace_csa_3_2_tree` | **PASS** | 41 | 1.515 | 1.416 | −21.4% | 4,170.0 (+0.3%) | 1.5785 (−0.9%) |
+| Variant | SOG Depth | **45nm Pred → True AT** | **45nm Area / Delay Δ** | **7nm Pred → True AT (Fmax)** | **7nm Area / Delay Δ** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `baseline_chain` | 46 | `1.618 → 1.801 ns` | `4,156 um²` (base) | `1.192 → 1.247 ns` (`0.80 GHz`) | `294 um²` (base) |
+| **`balanced_width_pruned_tree`** | 39 | **`1.403 → 1.312 ns` (#1)** | `4,162 um²` (**−27.2%**) | `1.030 → 0.860 ns` (`1.16 GHz`) | `292 um²` (−31.0%) |
+| **`split_byte_parallel_tree`** | **35** | **`1.418 → 1.336 ns` (#2)** | `4,171 um²` (**−25.8%**) | **`0.964 → 0.815 ns` (#1, `1.23 GHz`)** | `294 um²` (**−34.6% / +53% Fmax**) |
+| **`wallace_csa_3_2_tree`** | 41 | `1.515 → 1.416 ns` | `4,170 um²` (−21.4%) | **`0.971 → 0.822 ns` (#2, `1.22 GHz`)** | **`289 um²`** (**−34.1%**, smallest) |
+| `csa_4_2_symmetric_tree` | 41 | `1.521 → 1.338 ns` | `4,162 um²` (−25.7%) | `0.981 → 0.875 ns` (`1.14 GHz`) | `290 um²` (−29.8%) |
 
 ---
 
@@ -104,8 +114,9 @@ pytest -v
 ```text
 open-ppa-surrogate/
 ├── scripts/
-│   ├── colab_setup_eda.sh           # Native Linux/Colab installer for Yosys, OpenROAD, NanGate45 & ASAP7
-│   └── run_v2_benchmark.py          # Reproducible CircuitNet 3.0 v2 + OpenROAD transfer-learning benchmark
+│   ├── colab_setup_eda.sh           # Native Linux/Colab installer for Yosys, OpenROAD, NanGate45 & ASAP7 (LEF+LIB)
+│   ├── run_v2_benchmark.py          # Reproducible CircuitNet 3.0 v2 + NanGate45 transfer-learning benchmark
+│   └── run_asap7_transfer.py        # Reproducible 45nm -> 7nm FinFET (ASAP7) cross-node transfer & rewrite benchmark
 ├── notebooks/
 │   └── OpenPPA_Colab_Ultra.ipynb    # End-to-end Colab notebook (synthetic sweep, CircuitNet 3.0, DSE, Rewriter)
 ├── src/open_ppa/

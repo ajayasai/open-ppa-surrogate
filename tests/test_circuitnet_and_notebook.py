@@ -14,7 +14,13 @@ from open_ppa.data.circuitnet_loader import (
     parse_power_summary,
 )
 from open_ppa.eda.activity_profiler import parse_vcd_toggle_rate
-from open_ppa.eda.openroad_oracle import parse_abc_delay_ns, parse_opensta_reports, parse_yosys_stat
+from open_ppa.eda.openroad_oracle import (
+    detect_liberty_units,
+    merge_liberty_files,
+    parse_abc_delay_ns,
+    parse_opensta_reports,
+    parse_yosys_stat,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -53,6 +59,47 @@ Design area 418 u^2 50% utilization.
     assert abs(parsed["arrival_time_ns"] - 1.923) < 1e-6
     assert abs(parsed["total_power_mw"] - 0.355) < 1e-5
     assert "Startpoint:" in parsed["critical_path_text"]
+
+    # ASAP7 7nm 1ps time_unit scaling test
+    asap7_sta = """
+   285.40   data arrival time
+wns max -12.50
+tns max -84.00
+Design area 112.4 u^2 50% utilization.
+"""
+    p7 = parse_opensta_reports(asap7_sta, clock_period_ns=0.5, time_unit_per_ns=1000.0)
+    assert abs(p7["arrival_time_ns"] - 0.2854) < 1e-6
+    assert abs(p7["wns_ns"] - (-0.0125)) < 1e-6
+    assert abs(p7["area_um2"] - 112.4) < 1e-5
+
+
+def test_detect_liberty_units(tmp_path: Path) -> None:
+    ng = tmp_path / "ng45.lib"
+    ng.write_text('library (ng) { time_unit : "1ns"; capacitive_load_unit (1,ff); }\n')
+    assert detect_liberty_units(ng) == (1.0, 10.0)
+
+    a7 = tmp_path / "asap7.lib"
+    a7.write_text('library (asap7) { time_unit : "1ps"; capacitive_load_unit (1,ff); }\n')
+    assert detect_liberty_units(a7) == (1000.0, 2.0)
+
+    # Test multi-file Liberty merging + semicolon sanitization
+    l1 = tmp_path / "invbuf.lib"
+    l1.write_text(
+        'library (invbuf) {\n  time_unit : "1ps";\n  lu_table_template (t1) { variable_1 : input_net_transition; }\n'
+        '  cell (BUFx2) {\n    area : 0.0729\n    pin (Y) { function : "A"; }\n  }\n}\n'
+    )
+    l2 = tmp_path / "simple.lib"
+    l2.write_text(
+        'library (simple) {\n  time_unit : "1ps";\n  lu_table_template (t1) { variable_1 : input_net_transition; }\n'
+        '  lu_table_template (t2) { variable_1 : total_output_net_capacitance; }\n'
+        '  cell (AND2x2) {\n    area : 0.0972;\n    pin (Y) { function : "(A * B)"; }\n  }\n}\n'
+    )
+    merged = merge_liberty_files([l1, l2], tmp_path / "merged.lib")
+    mtxt = merged.read_text()
+    assert "area : 0.0729;" in mtxt
+    assert "cell (BUFx2)" in mtxt and "cell (AND2x2)" in mtxt
+    assert mtxt.count("lu_table_template (t1)") == 1
+    assert "lu_table_template (t2)" in mtxt
 
 
 def test_circuitnet_loader_and_power_parser(tmp_path: Path) -> None:

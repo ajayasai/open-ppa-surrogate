@@ -98,14 +98,14 @@ if [ ! -f "${NG45_MACRO_LEF}" ]; then
         || curl -fL --retry 3 "${ORFS_RAW}/nangate45/lef/NangateOpenCellLibrary.macro.lef" -o "${NG45_MACRO_LEF}"
 fi
 
-# Fetch ASAP7 RVT typical/TT core combinational + sequential liberty slices for 7nm experiments
+# Fetch ASAP7 RVT typical/TT core combinational + sequential liberty slices + LEFs for 7nm experiments
 ASAP7_BASE="${ORFS_RAW}/asap7/lib/NLDM"
 for f in \
-    asap7sc7p5t_AO_RVT_TT_nldm_211120.lib.gz \
     asap7sc7p5t_INVBUF_RVT_TT_nldm_220122.lib.gz \
+    asap7sc7p5t_SIMPLE_RVT_TT_nldm_211120.lib.gz \
+    asap7sc7p5t_AO_RVT_TT_nldm_211120.lib.gz \
     asap7sc7p5t_OA_RVT_TT_nldm_211120.lib.gz \
-    asap7sc7p5t_SEQ_RVT_TT_nldm_220123.lib \
-    asap7sc7p5t_SIMPLE_RVT_TT_nldm_211120.lib.gz; do
+    asap7sc7p5t_SEQ_RVT_TT_nldm_220123.lib; do
     OUT_FILE="${INSTALL_ROOT}/pdk/asap7/${f%.gz}"
     if [ ! -f "${OUT_FILE}" ]; then
         if [[ "${f}" == *.gz ]]; then
@@ -115,6 +115,20 @@ for f in \
         fi
     fi
 done
+
+ASAP7_TECH_LEF="${INSTALL_ROOT}/pdk/asap7/asap7_tech_1x_201209.lef"
+ASAP7_MACRO_LEF="${INSTALL_ROOT}/pdk/asap7/asap7sc7p5t_28_R_1x_220121a.lef"
+if [ ! -f "${ASAP7_TECH_LEF}" ]; then
+    curl -fL --retry 3 "${ORFS_RAW}/asap7/lef/asap7_tech_1x_201209.lef" -o "${ASAP7_TECH_LEF}"
+fi
+if [ ! -f "${ASAP7_MACRO_LEF}" ]; then
+    curl -fL --retry 3 "${ORFS_RAW}/asap7/lef/asap7sc7p5t_28_R_1x_220121a.lef" -o "${ASAP7_MACRO_LEF}"
+fi
+
+# Fix upstream ASAP7 INVBUF_220122.lib missing trailing semicolons on `area : <val>` lines
+# (Yosys/ABC strict Liberty->SCL parser drops all 37 BUF/INV cells without this fix!)
+sed -i -E 's/^([[:space:]]*area[[:space:]]*:[[:space:]]*[0-9.eE+-]+)[[:space:]]*$/\1;/' "${INSTALL_ROOT}"/pdk/asap7/*.lib
+rm -rf /tmp/yosys-liberty-scl-cache-*
 
 echo ""
 echo "=== Setup Complete ==="
