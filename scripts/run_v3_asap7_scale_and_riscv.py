@@ -194,16 +194,18 @@ def _collect_design_files(src_dir: Path, config_mk: Path | None = None) -> tuple
 def _evaluate_model_metrics(model, samples: list[PPADatasetSample]) -> dict:
     y_true = np.stack([s.targets for s in samples], axis=0)
     mu, _ = model.predict(samples)
-    m = evaluate_ppa_predictions(y_true, mu, TARGET_NAMES)
+    m5 = evaluate_ppa_predictions(y_true, mu, TARGET_NAMES, top_k=5)
+    m10 = evaluate_ppa_predictions(y_true, mu, TARGET_NAMES, top_k=10)
     return {
         k: {
-            "r2": round(v["r2"], 4),
-            "mae": round(v["mae"], 4),
-            "mape": round(v["mape"], 2),
-            "spearman": round(v["spearman"], 4),
-            "top5_recall": round(v["top5_recall"], 3),
+            "r2": v["r2"],
+            "mae": v["mae"],
+            "mape_pct": v["mape_pct"],
+            "spearman_rho": v["spearman_rho"],
+            "top5_recall": v["top5_recall"],
+            "top10_recall": m10[k]["top10_recall"],
         }
-        for k, v in m.items()
+        for k, v in m5.items()
     }
 
 
@@ -346,31 +348,35 @@ def main() -> None:
     m_xgb_v3.save(ckpt_dir / "asap7_v3_xgb.pkl")
     print(f"Trained v3 LightGBM + XGBoost (56d) in {time.perf_counter()-t_tr:.1f}s", flush=True)
 
-    # Train v3 3-Seed Cross-Node Fine-Tuned Endpoint BiGNN (45nm CircuitNet 3.0 -> 7nm Real Silicon!)
+    # Load or train v3 3-Seed Cross-Node Fine-Tuned Endpoint BiGNN (45nm CircuitNet 3.0 -> 7nm Real Silicon!)
     v3_gnns = []
     for seed in (42, 137, 2026):
         t_s = time.perf_counter()
-        base_ckpt = ckpt_dir / f"ep_res_gnn_v2_s{seed}.pt"
-        if not base_ckpt.exists():
-            base_ckpt = ckpt_dir / "ep_res_gnn_v2_s42.pt"
         ft_ckpt = ckpt_dir / f"asap7_v3_gnn_s{seed}.pt"
-        m_gnn = GNNPPASurrogate.load(base_ckpt)
-        hist = m_gnn.fine_tune(
-            tr_v3,
-            target_val_samples=va_v3,
-            epochs=90,
-            batch_size=12,
-            lr=3.5e-4,
-            backbone_lr_mult=0.25,
-            patience=18,
-            checkpoint_path=ft_ckpt,
-            verbose=False,
-        )
-        print(
-            f"  v3 45nm->7nm Fine-Tuned BiGNN seed={seed}: best_val={hist.best_val_loss:.4f} "
-            f"@ ep {hist.best_epoch} ({time.perf_counter()-t_s:.1f}s)",
-            flush=True,
-        )
+        if ft_ckpt.exists():
+            m_gnn = GNNPPASurrogate.load(ft_ckpt)
+            print(f"  Loaded cached v3 45nm->7nm Fine-Tuned BiGNN seed={seed} from {ft_ckpt.name}", flush=True)
+        else:
+            base_ckpt = ckpt_dir / f"ep_res_gnn_v2_s{seed}.pt"
+            if not base_ckpt.exists():
+                base_ckpt = ckpt_dir / "ep_res_gnn_v2_s42.pt"
+            m_gnn = GNNPPASurrogate.load(base_ckpt)
+            hist = m_gnn.fine_tune(
+                tr_v3,
+                target_val_samples=va_v3,
+                epochs=90,
+                batch_size=12,
+                lr=3.5e-4,
+                backbone_lr_mult=0.25,
+                patience=18,
+                checkpoint_path=ft_ckpt,
+                verbose=False,
+            )
+            print(
+                f"  v3 45nm->7nm Fine-Tuned BiGNN seed={seed}: best_val={hist.best_val_loss:.4f} "
+                f"@ ep {hist.best_epoch} ({time.perf_counter()-t_s:.1f}s)",
+                flush=True,
+            )
         v3_gnns.append(m_gnn)
 
     gnn3_v3 = EnsembleSurrogate(v3_gnns).fit_weights(va_v3)
@@ -387,12 +393,12 @@ def main() -> None:
         "v3_stacked_ensemble": _evaluate_model_metrics(surrogate_v3, te_v3),
     }
     print("\n=== v2 vs v3 Unseen 7nm Real-Silicon Test Metrics ===", flush=True)
-    for mname in ("v2_38synth_on_v3_test", "v3_lightgbm", "v3_3seed_ft_bignn", "v3_stacked_ensemble"):
+    for mname in ("v2_38synth_on_v3_test", "v3_lightgbm", "v3_xgboost", "v3_3seed_ft_bignn", "v3_stacked_ensemble"):
         row = v3_eval[mname]
         print(
-            f"  {mname:24s} | Area R2={row['area_um2']['r2']:+.4f} MAPE={row['area_um2']['mape']:5.1f}% | "
-            f"AT R2={row['arrival_time_ns']['r2']:+.4f} MAPE={row['arrival_time_ns']['mape']:5.1f}% rho={row['arrival_time_ns']['spearman']:.3f} | "
-            f"Pwr R2={row['total_power_mw']['r2']:+.4f} MAPE={row['total_power_mw']['mape']:5.1f}%",
+            f"  {mname:24s} | Area R2={row['area_um2']['r2']:+.4f} MAPE={row['area_um2']['mape_pct']:5.1f}% rho={row['area_um2']['spearman_rho']:.3f} | "
+            f"AT R2={row['arrival_time_ns']['r2']:+.4f} MAPE={row['arrival_time_ns']['mape_pct']:5.1f}% rho={row['arrival_time_ns']['spearman_rho']:.3f} | "
+            f"Pwr R2={row['total_power_mw']['r2']:+.4f} MAPE={row['total_power_mw']['mape_pct']:5.1f}% rho={row['total_power_mw']['spearman_rho']:.3f}",
             flush=True,
         )
 
