@@ -10,10 +10,16 @@ An open-source replication of **RTL-stage Power, Performance, and Area (PPA) int
 ## Architecture: Two-Tier Early-PPA Funnel (v2)
 
 ```text
-RTL Source (.v / .sv) + Target Clock Period
+RTL Source (.v / .sv) or Multi-Module RISC-V SoC (e.g., Kunminghu-v3 `XSCore`) + Target Clock Period
    │
    ▼
-[1. RTL → Bit-Level Simple Operator Graph (SOG)]      (Yosys: proc → flatten → techmap → ABC → JSON)
+[0. Large-Core Hierarchical & SRAM Frontend]          (`yosys_runner.py`, `sram_macros.py`, `hierarchy_runner.py`)
+   │  • `yosys-slang` (`read_slang`) IEEE 1800-2017 SystemVerilog with automatic `read_verilog -sv` fallback
+   │  • Auto-detects & blackboxes SRAM macros (`SRAMTemplate_*`, `fakeram*`, etc.) + calibrated 7nm/45nm/130nm PPA
+   │  • Auto-partitions oversized parent modules (`> max_nodes_per_block`) & memoizes repeated lanes/ALUs
+   │
+   ▼
+[1. RTL → Bit-Level Simple Operator Graph (SOG)]      (Yosys: proc → flatten → memory → techmap → ABC → JSON)
    │  • Technology-independent single-bit primitives ($_AND_, $_OR_, $_XOR_, $_NOT_, $_MUX_, $_DFF_*)
    │  • Cuts sequential feedback loops at DFF boundaries & excludes clock nets from data message passing
    │  • Vectorless Parker-McCluskey signal-probability (p1), toggle-rate (α), & glitch-skew propagation
@@ -90,6 +96,47 @@ Four cycle-accurate microarchitectural rewrites of `dot_l8_w8_chain` (`src/open_
 | **`wallace_csa_3_2_tree`** | 41 | `1.515 → 1.416 ns` | `4,170 um²` (−21.4%) | **`0.971 → 0.822 ns` (#2, `1.22 GHz`)** | **`289 um²`** (**−34.1%**, smallest) |
 | `csa_4_2_symmetric_tree` | 41 | `1.521 → 1.338 ns` | `4,162 um²` (−25.7%) | `0.981 → 0.875 ns` (`1.14 GHz`) | `290 um²` (−29.8%) |
 
+### 4. Large Hierarchical SystemVerilog RISC-V Cores on **7nm FinFET (`ASAP7`)** (`scripts/run_kunminghu_benchmark.py`)
+
+Evaluated **zero-shot** using our 45nm→7nm fine-tuned stacked surrogate + hierarchical auto-partitioner + analytical 7nm SRAM macro engine, and validated live against **OpenROAD `26Q4` + OpenSTA (`ASAP7` 7nm)**:
+
+#### A. Kunminghu-v3-Style SystemVerilog OoO + Vector (`YunSuan`) + `320 Kb` SRAM Core Slice (`KMHv3_CoreSlice.sv`)
+12 logic instances across 6 unique modules (`4× IntAlu64`, `4× YunSuan_VecLane`, `2× IntMul16`, `DecodeUnit`, `IssueQueueArbiter`, `LsuAddrCam`) + `4× SRAMTemplate_*` macros (`320 Kb`):
+- **Full-Core Surrogate Runtime:** **`2.56s`** vs **`15.18s`** OpenROAD (**`5.9×` faster** via repeated-instance memoization)
+- **Logic Area Roll-Up (zero-shot):** **`1,937.6 um²`** predicted vs **`1,836.0 um²`** OpenROAD (**`5.5%` error**)
+- **Logic Power Roll-Up (zero-shot):** **`6.098 mW`** predicted vs **`6.152 mW`** OpenROAD (**`0.89%` error**)
+- **Critical Block & Timing (zero-shot):** Exact critical block **`KMHv3_IntAlu64`** identified — **`2.532 ns`** predicted vs **`2.714 ns`** OpenSTA (**`6.7%` error**; `2.640 ns` core roll-up incl. wire margin)
+- **Auto-Detected SRAM Macros (`4× SRAMTemplate_*`, `320.0 Kb`):** `16,173.7 um²` SRAM area (`89.3%` of `18,111.4 um²` total), `21.44 mW` SRAM power (`77.9%` of `27.54 mW` total), `0.503–0.564 ns` access time
+
+| Unique Logic Module | Inst | SOG Nodes | Pred → True Area (`1×`) | Area Err | Pred → True AT (`ns`) | AT Err | Pred → True Power (`1×`, `mW`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`KMHv3_IntAlu64`** *(Critical)* | `×4` | `2,978` | `264.0 → 242.0 um²` | **9.1%** | `2.532 → 2.714 ns` | **6.7%** | `0.649 → 0.781 mW` |
+| **`KMHv3_YunSuan_VecLane`** | `×4` | `1,545` | `123.4 → 122.0 um²` | **1.1%** | `1.050 → 1.157 ns` | **9.3%** | `0.494 → 0.468 mW` |
+| **`KMHv3_IntMul16`** | `×2` | `1,714` | `154.5 → 160.0 um²` | **3.4%** | `0.775 → 0.969 ns` | 20.1% | `0.577 → 0.469 mW` |
+| `KMHv3_DecodeUnit` | `×1` | `231` | `30.4 → 26.0 um²` | 16.8% | `0.352 → 0.461 ns` | 23.6% | `0.103 → 0.153 mW` |
+| `KMHv3_LsuAddrCam` | `×1` | `787` | `32.1 → 24.0 um²` | 33.7% | `0.503 → 0.254 ns` | 97.7% | `0.153 → 0.034 mW` |
+| `KMHv3_IssueQueueArbiter` | `×1` | `210` | `16.7 → 10.0 um²` | 66.5% | `0.363 → 0.171 ns` | 113.1% | `0.119 → 0.028 mW` |
+
+#### B. Real Upstream Open-Source RISC-V Core (**ORFS `riscv32i`**, `24` Verilog Files, Unmodified)
+Fetched live from `The-OpenROAD-Project/OpenROAD-flow-scripts/flow/designs/src/riscv32i` and evaluated zero-shot on ASAP7 7nm:
+- **Full-SoC `riscv_top` (`2.33s`):** Automatically traversed all 24 upstream files and detected/priced all **`4× fakeram7_256x32`** SRAM macros in `dmem` (`32.0 Kb`, `1,519.1 um²`, `0.432 ns` access time; total SoC area `2,135.5 um²`).
+- **CPU Core `riscv` (`controller` + `datapath` + 32×32 `regfile`, `2.04s` vs `8.06s` OpenROAD = `4.0×` faster):**
+  - **Area:** `563.8 um²` predicted vs `791.0 um²` OpenROAD (`28.7%` zero-shot error; accurately pinpointed `datapath` with `6,320` SOG nodes as the dominant area/timing block).
+  - **Timing Boundary Limitation (Honest Finding):** Unlike deeply pipelined cores (`KMHv3_CoreSlice`, where module boundaries are registered), `ORFS riscv32i` is an **unpipelined single-cycle CPU** whose worst path chains combinationally *across* `controller → datapath` through an unbuffered `fanout=94` decode net (`321.8 ps` slew pre-buffering, `6.01 ns` post-synth OpenSTA vs `1.94 ns` partitioned block max). For unpipelined cores, score the flattened core (`max_nodes_per_block` above core size) or evaluate post-buffering; for pipelined multi-stage cores like XiangShan Kunminghu-v3, hierarchical partitioning tracks block silicon closely (`5.5%` area / `0.89%` power / `6.7%` timing).
+
+#### Turnkey CLI for Full XiangShan Kunminghu-v3 RTL (`XSCore` / `XSTop`)
+```bash
+# Point directly at Chisel/CIRCT-generated Kunminghu-v3 SystemVerilog RTL:
+python scripts/predict_kunminghu.py \
+  --rtl-dir /path/to/XiangShan/build/rtl \
+  --top XSCore \
+  --pdk asap7 \
+  --clock-ns 0.33 \
+  --checkpoint /path/to/ft_asap7_7nm_gnn.pt \
+  --dataset-pkl /path/to/dataset_asap7_7nm_openroad.pkl \
+  --out kunminghu_v3_asap7_ppa.json
+```
+
 ---
 
 ## Quick Start
@@ -116,16 +163,18 @@ open-ppa-surrogate/
 ├── scripts/
 │   ├── colab_setup_eda.sh           # Native Linux/Colab installer for Yosys, OpenROAD, NanGate45 & ASAP7 (LEF+LIB)
 │   ├── run_v2_benchmark.py          # Reproducible CircuitNet 3.0 v2 + NanGate45 transfer-learning benchmark
-│   └── run_asap7_transfer.py        # Reproducible 45nm -> 7nm FinFET (ASAP7) cross-node transfer & rewrite benchmark
+│   ├── run_asap7_transfer.py        # Reproducible 45nm -> 7nm FinFET (ASAP7) cross-node transfer & rewrite benchmark
+│   ├── run_kunminghu_benchmark.py   # Live 7nm ASAP7 validation on Kunminghu-v3 SV core slice & ORFS riscv32i core
+│   └── predict_kunminghu.py         # Turnkey CLI for hierarchical PPA + SRAM estimation on XiangShan Kunminghu-v3 RTL
 ├── notebooks/
 │   └── OpenPPA_Colab_Ultra.ipynb    # End-to-end Colab notebook (synthetic sweep, CircuitNet 3.0, DSE, Rewriter)
 ├── src/open_ppa/
-│   ├── sog/                         # Yosys SOG runner, STA-cut DAG, Parker-McCluskey activity & 56d features
-│   ├── eda/                         # OpenROAD/OpenSTA oracle, formal/miter verifier, Icarus VCD profiler
+│   ├── sog/                         # Yosys/slang SOG runner, SRAM macro model, hierarchical partitioner & 56d features
+│   ├── eda/                         # OpenROAD/OpenSTA oracle (multi-group STA), formal/miter verifier, VCD profiler
 │   ├── data/                        # Parameterized RTL suite, live CircuitNet 3.0 endpoint loader, group splits
 │   ├── models/                      # LightGBM/XGBoost ensembles, 6L Endpoint-Aware BiGNN + `fine_tune()`
 │   └── dse/                         # Pareto frontier, log-space stacked ensemble, two-tier DSE, Gemini rewriter
-└── tests/                           # 13 pytest checks covering SOG activity/DAG, VCD parser, CircuitNet, & DSE
+└── tests/                           # 17 pytest checks covering SOG, SRAM/hierarchy, slang, OpenSTA, CircuitNet, & DSE
 ```
 
 ---
