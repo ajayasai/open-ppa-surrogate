@@ -78,7 +78,8 @@ def test_slang_read_command_generation(tmp_path: Path) -> None:
     assert lines[0].startswith("read_slang ")
     assert "--top XSCore" in lines[0]
     assert "-DSYNTHESIS=1" in lines[0]
-    assert "--ignore-unknown-modules" in lines[0]
+    assert "--keep-hierarchy" in lines[0]
+    assert "--ignore-unknown-modules" not in lines[0]
     assert "setattr -mod -set blackbox 1 SRAMTemplate_512x256_1rw" in lines
 
     # Native built-in slang (Yosys 0.67+ / OSS CAD Suite) passes NO `-m` flag

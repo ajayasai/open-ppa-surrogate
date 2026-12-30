@@ -173,18 +173,15 @@ def _build_read_commands(
             f"-D{k}={v}" if v != "" else f"-D{k}" for k, v in eff_defines.items()
         ]
         top_flag = [f"--top {top_module}"] if top_module else []
-        # Only emit optional slang flags supported by this Yosys version (when help text is known)
+        # Only emit flags supported by Yosys 0.67+ built-in `read_slang` (sv-elab removed
+        # `--ignore-unknown-modules`, so never pass it; blackbox stubs use `(* blackbox *)`).
         opt_flags: list[str] = []
         if not slang_help_text or "--keep-hierarchy" in slang_help_text:
             opt_flags.append("--keep-hierarchy")
-        if not slang_help_text or "--ignore-unknown-modules" in slang_help_text:
-            opt_flags.append("--ignore-unknown-modules")
         if not slang_help_text or "--allow-use-before-declare" in slang_help_text:
             opt_flags.append("--allow-use-before-declare")
         if slang_help_text and "--single-unit" in slang_help_text and len(ordered_paths) > 1:
             opt_flags.append("--single-unit")
-        if slang_help_text and "--no-proc" not in slang_help_text:
-            pass
         slang_opts = [
             *opt_flags,
             *top_flag,
