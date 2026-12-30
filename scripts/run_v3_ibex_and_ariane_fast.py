@@ -49,7 +49,9 @@ def main() -> None:
 
     slang_mode = _resolve_slang_plugin("yosys")
     has_sv2v = sv2v_available()
-    print(f"Frontend check | read_slang={slang_mode} (avail={yosys_slang_available()}) | sv2v={has_sv2v} ({shutil.which('sv2v')})", flush=True)
+    help_proc = subprocess.run(["yosys", "-p", "help read_slang"], capture_output=True, text=True, check=False)
+    print(f"Frontend check | read_slang={slang_mode} (avail={yosys_slang_available()}) | sv2v={has_sv2v}", flush=True)
+    print("=== help read_slang (first 700 chars) ===\n" + help_proc.stdout[:700], flush=True)
 
     # Load v3 7nm Foundation Surrogate from Drive cache
     with (cache_dir / "dataset_asap7_v3_real.pkl").open("rb") as f:
@@ -157,49 +159,35 @@ def main() -> None:
         print("Ibex error:", str(exc)[:600], flush=True)
 
     # -------------------------------------------------------------------------
-    # 2. Parallel 8-Core Timing Check on 64-bit OpenHW CVA6 / Ariane136
+    # 2. Verify native `read_slang` on KMHv3_CoreSlice.sv as well (~3s!)
     # -------------------------------------------------------------------------
-    ar_dir = orfs_dir / "flow" / "designs" / "src" / "ariane136"
-    ar_files = sorted(p for p in ar_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".sv", ".v"))
-    t_ar = time.perf_counter()
-    ar_rep = predict_hierarchical_ppa(
-        rtl_files=ar_files,
+    from run_kunminghu_benchmark import KMHV3_SLICE_SV
+    kmh_dir = Path("/content/tmp_v3_kmh_slang")
+    kmh_dir.mkdir(exist_ok=True)
+    kmh_sv = kmh_dir / "KMHv3_CoreSlice.sv"
+    kmh_sv.write_text(KMHV3_SLICE_SV, encoding="utf-8")
+    t_kmh = time.perf_counter()
+    kmh_rep = predict_hierarchical_ppa(
+        rtl_files=[kmh_sv],
         surrogate=surrogate_v3,
-        top_module="ariane",
+        top_module="KMHv3_CoreSlice",
         pdk="asap7",
-        clock_period_ns=0.75,
-        max_nodes_per_block=25000,
-        include_dirs=[ar_dir],
+        clock_period_ns=0.5,
         use_slang="auto",
-        work_dir=Path("/content/tmp_v3_ariane_fast"),
+        work_dir=kmh_dir / "hier",
     )
-    ar_sec = time.perf_counter() - t_ar
-    ariane_res = {
-        "status": "ok",
-        "frontend_used": ar_rep.frontend_used,
-        "pred_sec_parallel": round(ar_sec, 2),
-        "speedup_vs_seq_943s": round(943.79 / max(ar_sec, 0.1), 1),
-        "unique_logic_modules": ar_rep.unique_logic_modules,
-        "total_logic_instances": ar_rep.total_logic_instances,
-        "total_area_um2": ar_rep.total_area_um2,
-        "logic_area_um2": ar_rep.logic_area_um2,
-        "sram_area_um2": ar_rep.sram_area_um2,
-        "total_sram_macros": ar_rep.total_sram_macros,
-        "total_sram_kbits": ar_rep.total_sram_kbits,
-        "total_power_mw": ar_rep.total_power_mw,
-        "estimated_core_at_ns": ar_rep.estimated_core_arrival_ns,
-        "estimated_fmax_ghz": ar_rep.estimated_fmax_ghz,
-        "critical_block": ar_rep.critical_block,
+    kmh_res = {
+        "frontend_used": kmh_rep.frontend_used,
+        "pred_sec": round(time.perf_counter() - t_kmh, 2),
+        "logic_area_um2": kmh_rep.logic_area_um2,
+        "total_area_um2": kmh_rep.total_area_um2,
+        "critical_block": kmh_rep.critical_block,
     }
-    print(
-        f"[64-bit OpenHW Ariane136 Parallel] {ar_sec:.2f}s ({ariane_res['speedup_vs_seq_943s']}x faster than 943.8s!) | "
-        f"Area={ar_rep.total_area_um2:.1f} um2 | SRAM={ar_rep.total_sram_macros} macros ({ar_rep.total_sram_kbits} Kb)",
-        flush=True,
-    )
+    print(f"[KMHv3_CoreSlice native check] frontend={kmh_rep.frontend_used} | {kmh_res}", flush=True)
 
-    out = {"slang_mode": slang_mode, "sv2v_available": has_sv2v, "lowrisc_ibex_sv": ibex_res, "ariane136_parallel": ariane_res}
-    (ckpt_dir / "v3_ibex_and_ariane_fast.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
-    print("V3_IBEX_ARIANE_JSON:\n" + json.dumps(out, indent=2), flush=True)
+    out = {"slang_mode": slang_mode, "lowrisc_ibex_sv": ibex_res, "kmhv3_slang_check": kmh_res}
+    (ckpt_dir / "v3_ibex_slang_verified.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    print("V3_IBEX_SLANG_JSON:\n" + json.dumps(out, indent=2), flush=True)
 
 
 if __name__ == "__main__":

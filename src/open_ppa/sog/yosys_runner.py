@@ -30,6 +30,7 @@ def _escape_yosys_path(path: Path) -> str:
 
 
 _SLANG_CACHE: dict[str, Optional[str]] = {}
+_SLANG_HELP_CACHE: dict[str, str] = {}
 
 
 def _help_has_read_slang(proc: subprocess.CompletedProcess[str]) -> bool:
@@ -63,6 +64,7 @@ def _resolve_slang_plugin(yosys_bin: str = "yosys") -> Optional[str]:
         )
         if _help_has_read_slang(proc):
             _SLANG_CACHE[resolved] = "builtin"
+            _SLANG_HELP_CACHE[resolved] = proc.stdout or ""
             return "builtin"
     except Exception:
         pass
@@ -88,6 +90,7 @@ def _resolve_slang_plugin(yosys_bin: str = "yosys") -> Optional[str]:
             )
             if _help_has_read_slang(proc):
                 _SLANG_CACHE[resolved] = cand
+                _SLANG_HELP_CACHE[resolved] = proc.stdout or ""
                 return cand
         except Exception:
             continue
@@ -156,6 +159,7 @@ def _build_read_commands(
     use_slang: bool,
     blackbox_modules: Optional[Iterable[str]] = None,
     slang_plugin: str = "slang",
+    slang_help_text: str = "",
 ) -> tuple[list[str], list[str]]:
     """Return `(yosys_cli_extra_args, script_read_lines)` for either `read_slang` or `read_verilog -sv`."""
     ordered_paths = _order_sv_files(rtl_paths)
@@ -169,12 +173,20 @@ def _build_read_commands(
             f"-D{k}={v}" if v != "" else f"-D{k}" for k, v in eff_defines.items()
         ]
         top_flag = [f"--top {top_module}"] if top_module else []
-        # `--keep-hierarchy` preserves child modules until explicit flatten; `--ignore-unknown-modules`
-        # cleanly blackboxes foundry SRAM macros / external IPs (like Kunminghu SRAMTemplate_*).
+        # Only emit optional slang flags supported by this Yosys version (when help text is known)
+        opt_flags: list[str] = []
+        if not slang_help_text or "--keep-hierarchy" in slang_help_text:
+            opt_flags.append("--keep-hierarchy")
+        if not slang_help_text or "--ignore-unknown-modules" in slang_help_text:
+            opt_flags.append("--ignore-unknown-modules")
+        if not slang_help_text or "--allow-use-before-declare" in slang_help_text:
+            opt_flags.append("--allow-use-before-declare")
+        if slang_help_text and "--single-unit" in slang_help_text and len(ordered_paths) > 1:
+            opt_flags.append("--single-unit")
+        if slang_help_text and "--no-proc" not in slang_help_text:
+            pass
         slang_opts = [
-            "--keep-hierarchy",
-            "--ignore-unknown-modules",
-            "--allow-use-before-declare",
+            *opt_flags,
             *top_flag,
             *inc_flags,
             *def_flags,
@@ -249,7 +261,8 @@ def rtl_to_sog_json(
         if has_sv and sv2v_available():
             modes.append("sv2v+read_verilog")
 
-    last_err = ""
+    all_errors: list[str] = []
+    slang_help = _SLANG_HELP_CACHE.get(resolved_bin, "")
     for mode in modes:
         cur_paths = rtl_paths
         sv2v_tmp: Optional[Path] = None
@@ -259,7 +272,7 @@ def rtl_to_sog_json(
                 convert_sv_with_sv2v(rtl_paths, sv2v_tmp, include_dirs=include_dirs, defines=defines)
                 cur_paths = [sv2v_tmp]
             except Exception as exc:
-                last_err += f"\nmode=sv2v failed: {exc}"
+                all_errors.append(f"mode=sv2v failed: {exc}")
                 continue
 
         try_slang = mode == "read_slang"
@@ -271,12 +284,16 @@ def rtl_to_sog_json(
             use_slang=try_slang,
             blackbox_modules=blackbox_modules,
             slang_plugin=slang_plugin or "builtin",
+            slang_help_text=slang_help if try_slang else "",
         )
         lines = list(read_lines)
-        if top_module:
-            lines.append(f"hierarchy -check -top {top_module}")
-        else:
-            lines.append("hierarchy -check -auto-top")
+        if not try_slang:
+            if top_module:
+                lines.append(f"hierarchy -check -top {top_module}")
+            else:
+                lines.append("hierarchy -check -auto-top")
+        elif top_module:
+            lines.append(f"hierarchy -top {top_module}")
 
         lines.extend(
             [
@@ -323,9 +340,9 @@ def rtl_to_sog_json(
                 yosys_script=script_text,
                 frontend_used=mode,
             )
-        last_err = f"frontend={mode} (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout[-1200:]}"
+        all_errors.append(f"frontend={mode} (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout[-800:]}")
 
-    raise RuntimeError(f"Yosys SOG extraction failed.\n{last_err}")
+    raise RuntimeError("Yosys SOG extraction failed.\n" + "\n---\n".join(all_errors))
 
 
 def elaborate_hierarchy_json(
@@ -361,7 +378,8 @@ def elaborate_hierarchy_json(
         if has_sv and sv2v_available():
             modes.append("sv2v+read_verilog")
 
-    last_err = ""
+    all_errors_h: list[str] = []
+    slang_help = _SLANG_HELP_CACHE.get(resolved_bin, "")
     for mode in modes:
         cur_paths = rtl_paths
         sv2v_tmp: Optional[Path] = None
@@ -371,7 +389,7 @@ def elaborate_hierarchy_json(
                 convert_sv_with_sv2v(rtl_paths, sv2v_tmp, include_dirs=include_dirs, defines=defines)
                 cur_paths = [sv2v_tmp]
             except Exception as exc:
-                last_err += f"\nmode=sv2v failed: {exc}"
+                all_errors_h.append(f"mode=sv2v failed: {exc}")
                 continue
 
         try_slang = mode == "read_slang"
@@ -382,11 +400,12 @@ def elaborate_hierarchy_json(
             defines=defines,
             use_slang=try_slang,
             slang_plugin=slang_plugin or "builtin",
+            slang_help_text=slang_help if try_slang else "",
         )
         lines = list(read_lines)
         if top_module:
             lines.append(f"hierarchy -top {top_module}")
-        else:
+        elif not try_slang:
             lines.append("hierarchy -auto-top")
         lines.extend(["proc", "opt_clean", f"write_json {_escape_yosys_path(out_path)}"])
         script_text = "\n".join(lines) + "\n"
@@ -420,9 +439,9 @@ def elaborate_hierarchy_json(
                 yosys_script=script_text,
                 frontend_used=mode,
             )
-        last_err = f"frontend={mode} (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout[-1200:]}"
+        all_errors_h.append(f"frontend={mode} (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout[-800:]}")
 
-    raise RuntimeError(f"Yosys hierarchical elaboration failed.\n{last_err}")
+    raise RuntimeError("Yosys hierarchical elaboration failed.\n" + "\n---\n".join(all_errors_h))
 
 
 def json_module_to_sog_json(

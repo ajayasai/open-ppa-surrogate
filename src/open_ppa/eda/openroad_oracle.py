@@ -389,6 +389,7 @@ class OpenROADOracle:
             abc_delay_ps = max(int(clock_period_ns * 1000.0), 100)
 
             from open_ppa.sog.yosys_runner import (
+                _SLANG_HELP_CACHE,
                 _build_read_commands,
                 _resolve_slang_plugin,
                 convert_sv_with_sv2v,
@@ -401,6 +402,7 @@ class OpenROADOracle:
                 if (use_slang == "always" or (use_slang == "auto" and has_sv))
                 else None
             )
+            slang_help = _SLANG_HELP_CACHE.get(yosys_path, "")
             want_slang = (use_slang == "always") or (slang_plugin is not None)
             modes: list[str] = []
             if want_slang:
@@ -422,18 +424,20 @@ class OpenROADOracle:
                     except Exception:
                         continue
 
+                try_slang = mode == "read_slang"
                 cli_extra, read_lines = _build_read_commands(
                     rtl_paths=cur_paths,
                     top_module=top_module,
                     include_dirs=None if sv2v_tmp else include_dirs,
                     defines=defines,
-                    use_slang=(mode == "read_slang"),
+                    use_slang=try_slang,
                     slang_plugin=slang_plugin or "builtin",
+                    slang_help_text=slang_help if try_slang else "",
                 )
                 ys_lines = list(read_lines)
                 ys_lines.extend(
                     [
-                        f"hierarchy -check -top {top_module}",
+                        f"hierarchy -top {top_module}" if try_slang else f"hierarchy -check -top {top_module}",
                         "proc; flatten; opt",
                         "fsm; opt; memory; opt",
                         "techmap; opt",
