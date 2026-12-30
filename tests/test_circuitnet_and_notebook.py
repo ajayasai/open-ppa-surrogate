@@ -72,6 +72,28 @@ Design area 112.4 u^2 50% utilization.
     assert abs(p7["wns_ns"] - (-0.0125)) < 1e-6
     assert abs(p7["area_um2"] - 112.4) < 1e-5
 
+    # Multi-path-group STA: asynchronous reset-recovery before synchronous core_clk must pick core_clk!
+    multi_sta = """
+Startpoint: reset (input port clocked by core_clk)
+Endpoint: _13919_ (recovery check against rising-edge clock core_clk)
+Path Group: asynchronous
+Path Type: max
+   105.1961   data arrival time
+   950.0000   data required time
+   844.8039   slack (MET)
+
+Startpoint: regfile_0 (rising edge-triggered flip-flop clocked by core_clk)
+Endpoint: pc_reg[31] (rising edge-triggered flip-flop clocked by core_clk)
+Path Group: core_clk
+Path Type: max
+  1842.5000   data arrival time
+   980.0000   data required time
+  -862.5000   slack (VIOLATED)
+"""
+    pm = parse_opensta_reports(multi_sta, clock_period_ns=1.0, time_unit_per_ns=1000.0)
+    assert abs(pm["arrival_time_ns"] - 1.8425) < 1e-5
+    assert "Path Group: core_clk" in pm["critical_path_text"]
+
 
 def test_detect_liberty_units(tmp_path: Path) -> None:
     ng = tmp_path / "ng45.lib"

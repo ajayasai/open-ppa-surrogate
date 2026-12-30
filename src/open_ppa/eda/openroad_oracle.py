@@ -244,13 +244,38 @@ def parse_opensta_reports(
     if m_tns:
         result["tns_ns"] = float(m_tns.group(1)) / t_div
 
-    # Worst arrival time from report_checks: "   1.83   data arrival time" (or "183.4  data arrival time" in ps)
-    m_arr = re.search(r"([+\-]?[0-9]+(?:\.[0-9]+)?)\s+data arrival time", sta_stdout)
-    if m_arr:
-        result["arrival_time_ns"] = float(m_arr.group(1)) / t_div
+    # Parse all reported path blocks (OpenSTA outputs one per Path Group alphabetically, so
+    # `Path Group: asynchronous` reset-recovery can appear BEFORE `Path Group: core_clk`!).
+    # Prefer synchronous path blocks (excluding `asynchronous` recovery/removal checks) and pick
+    # the worst (maximum) data arrival time.
+    path_blocks = re.findall(r"(Startpoint:.*?slack\s+\((?:MET|VIOLATED)\))", sta_stdout, re.DOTALL)
+    sync_blocks = [
+        b for b in path_blocks
+        if not re.search(r"Path Group:\s*asynchronous\b", b, re.IGNORECASE)
+        and not re.search(r"\((?:recovery|removal)\s+check\b", b, re.IGNORECASE)
+    ]
+    chosen_blocks = sync_blocks or path_blocks
+
+    best_arr_ns: Optional[float] = None
+    best_block = ""
+    for blk in chosen_blocks:
+        m_a = re.search(r"([+\-]?[0-9]+(?:\.[0-9]+)?)\s+data arrival time", blk)
+        if m_a:
+            val_ns = float(m_a.group(1)) / t_div
+            if best_arr_ns is None or val_ns > best_arr_ns:
+                best_arr_ns = val_ns
+                best_block = blk.strip()[:2000]
+
+    if best_arr_ns is not None:
+        result["arrival_time_ns"] = best_arr_ns
+        result["critical_path_text"] = best_block
     else:
-        # Derive arrival time from clock period - wns when direct line absent
-        result["arrival_time_ns"] = max(clock_period_ns - result["wns_ns"], 0.0)
+        all_arr = [float(x) / t_div for x in re.findall(r"([+\-]?[0-9]+(?:\.[0-9]+)?)\s+data arrival time", sta_stdout)]
+        if all_arr:
+            result["arrival_time_ns"] = max(all_arr)
+        else:
+            # Derive arrival time from clock period - wns when direct line absent
+            result["arrival_time_ns"] = max(clock_period_ns - result["wns_ns"], 0.0)
 
     # Power table Total row (OpenSTA prints Watts by default -> convert W -> mW):
     # Example: "Total                  1.23e-04   2.34e-04   5.67e-06   3.63e-04 100.0%"
@@ -268,10 +293,8 @@ def parse_opensta_reports(
         result["leakage_power_mw"] = float(m_pwr.group(3)) * scale
         result["total_power_mw"] = float(m_pwr.group(4)) * scale
 
-    # Extract concise critical path snippet for Gemini bottleneck prompts
-    m_path = re.search(r"(Startpoint:.*?slack\s+\((?:MET|VIOLATED)\))", sta_stdout, re.DOTALL)
-    if m_path:
-        result["critical_path_text"] = m_path.group(1).strip()[:2000]
+    if not result["critical_path_text"] and path_blocks:
+        result["critical_path_text"] = path_blocks[0].strip()[:2000]
 
     return result
 
@@ -426,7 +449,8 @@ class OpenROADOracle:
                     "  set_output_delay -clock virt_clk 0.0 [all_outputs]",
                     "}",
                     f"set_load {default_load:.4f} [all_outputs]",
-                    "report_checks -path_delay max -fields {slew cap input_pins nets fanout} -digits 4",
+                    "catch { report_checks -path_delay max -path_group core_clk -fields {slew cap input_pins nets fanout} -digits 4 }",
+                    "report_checks -path_delay max -group_count 4 -fields {slew cap input_pins nets fanout} -digits 4",
                     "report_wns -max -digits 4",
                     "report_tns -max -digits 4",
                     "report_power -digits 6",
